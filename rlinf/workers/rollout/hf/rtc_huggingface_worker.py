@@ -32,7 +32,7 @@ from rlinf.data.schema.embodied_types import (
     RTCRequest,
 )
 from rlinf.envs import SupportedEnvType
-from rlinf.scheduler import Channel, Worker
+from rlinf.scheduler import Channel, ComponentPlacement, Worker
 from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 
 
@@ -44,8 +44,8 @@ class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
     carries data sent to the env worker (RTC action responses).
     """
 
-    def __init__(self, cfg: DictConfig):
-        super().__init__(cfg)
+    def __init__(self, cfg: DictConfig, placement: ComponentPlacement | None = None):
+        super().__init__(cfg, placement)
         self._rtc_eval_model_actions: torch.Tensor | None = None
         self._rtc_eval_anchor: torch.Tensor | None = None
         rtc_cfg = self.cfg.runner.get("rtc", {})
