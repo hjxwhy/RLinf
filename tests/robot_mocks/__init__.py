@@ -39,7 +39,7 @@ import sys
 import types
 from typing import Any, Iterator
 
-from . import arms, cameras, grippers, sdks, teleop
+from . import arms, cameras, grippers, sdks, teleop, unitree_g1
 from ._fakes import Recorder, module
 
 __all__ = ["Recorder", "mocked_sdks", "module", "sdk_modules"]
@@ -144,6 +144,7 @@ def sdk_modules() -> dict[str, types.ModuleType]:
     made.update(grippers.modules())
     made.update(sdks.modules())
     made.update(teleop.modules())
+    made.update(unitree_g1.G1Bench().modules())
     return made
 
 

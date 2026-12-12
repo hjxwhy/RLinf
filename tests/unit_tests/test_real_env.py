@@ -6820,10 +6820,10 @@ def test_arx5_eval_keeps_noncooperative_simulators_on_original_thread(cooperativ
         assert worker._eval_future is None
         assert (eval_threads[0] is not caller_thread) == cooperative
 
-        # Subclasses with a sync evaluate() override never report cooperative stop.
+        # RTC shares the base worker's interruptible evaluation lifecycle.
         rtc_worker = object.__new__(RTCEnvWorker)
         rtc_worker.eval_env_list = [wrapped]
-        assert not rtc_worker.supports_cooperative_stop()
+        assert rtc_worker.supports_cooperative_stop() == cooperative
     finally:
         env.close()
 
@@ -7722,3 +7722,259 @@ def test_ur_collection_binary_gripper_buttons_and_reset(
             assert opened["state"]["gripper_position"][0] == pytest.approx(0.085)
         finally:
             env.close()
+
+
+@pytest.fixture
+def g1_bench(monkeypatch):
+    from robot_mocks.unitree_g1 import G1Bench
+
+    from rlinf.envs.real.env import RealWorldEnv
+
+    bench = G1Bench()
+    for name, mod in bench.modules().items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.setattr(
+        RealWorldEnv,
+        "realworld_setup",
+        staticmethod(lambda: pytest.fail("G1 started ROS setup")),
+    )
+    return bench
+
+
+def _g1_eval_cfg(monkeypatch):
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.config import validate_eval_env_cfg, validate_only_eval_rollout_model
+
+    monkeypatch.setenv("EMBODIED_PATH", str(_ROOT / "examples/embodiment"))
+    with initialize_config_dir(
+        version_base=None, config_dir=str(_ROOT / "evaluations/realworld")
+    ):
+        cfg = compose(
+            config_name="realworld_g1_joint_eval",
+            overrides=["rollout.model.model_path=/offline/weights.safetensors"],
+        )
+    validate_only_eval_rollout_model(cfg.rollout.model)
+    validate_eval_env_cfg(cfg, 1, 1, cfg.rollout.model.num_action_chunks)
+    return cfg
+
+
+def test_g1_realworld_eval_records_wbc_chunk_and_ordered_views(
+    g1_bench, monkeypatch, tmp_path
+):
+    from rlinf.envs.real import RealWorldEnv
+    from rlinf.envs.wrappers.collect_episode import CollectEpisode
+    from rlinf.scheduler.cluster.config import ClusterConfig
+
+    cfg = _g1_eval_cfg(monkeypatch)
+    hardware = ClusterConfig.from_dict_cfg(cfg.cluster).node_groups[1].hardware
+    discovery = RobotDiscovery.registry["UnitreeG1"].discovery_cls
+    info = discovery.enumerate(1, hardware.configs).infos[0]
+    cfg.env.eval.max_episode_steps = 2
+    base = RealWorldEnv(cfg.env.eval, 1, 0, 1, SimpleNamespace(hardware_infos=[info]))
+    with closing(
+        CollectEpisode(base, save_dir=str(tmp_path), fps=30, robot_type="UnitreeG1")
+    ) as env:
+        obs, _ = env.reset()
+        assert g1_bench.options == {
+            "net": "eth0",
+            "domain_id": 0,
+            "live_grippers": True,
+            "manage_fsm": False,
+            "writable": False,
+        }
+        np.testing.assert_array_equal(obs["main_images"][0, 0, 0], [10, 2, 1])
+        np.testing.assert_array_equal(
+            obs["extra_view_images"][0, :, 0, 0], [[11, 2, 1], [12, 2, 1]]
+        )
+        np.testing.assert_array_equal(obs["states"][0, 18:], [1.5, 2.5, *range(15)])
+        hold = base.get_hold_actions(np.full((1, 40), 99))[0]
+        np.testing.assert_allclose(
+            hold[:14], [1, 2, 3, 0, 0, 0, 4, 5, 6, 0, 0, np.pi / 2, 1.5, 2.5], atol=1e-6
+        )
+        np.testing.assert_allclose(hold[-7:], [0, 0, 0, 12, 14, 13, 0.74])
+        actions = np.arange(80, dtype=np.float32).reshape(1, 2, 40)
+        env.chunk_step(actions)
+        assert not g1_bench.sent
+        assert len(g1_bench.inputs) == 2
+        for index, (targets, live) in enumerate(g1_bench.inputs):
+            np.testing.assert_array_equal(
+                targets["action.pivot"], actions[0, index, 33:]
+            )
+            np.testing.assert_array_equal(
+                live["current_lr_arm_q"], [index] * 7 + [3] * 7
+            )
+            np.testing.assert_array_equal(live["current_lr_arm_dq"], [4] * 7 + [5] * 7)
+            np.testing.assert_array_equal(
+                live["current_lower_body"], np.arange(15) + index
+            )
+    assert g1_bench.closed == ["camera", "robot", "dds", "dds"]
+    with next(tmp_path.rglob("*.pkl")).open("rb") as f:
+        recorded = pickle.load(f)
+    assert len(recorded["actions"]) == 2
+
+
+def test_g1_no_commands_during_warmup_or_after_episode_end(g1_bench, monkeypatch):
+    from rlinf.envs.real import RealWorldEnv
+    from rlinf.robotics import G1RobotConfig
+
+    cfg = _g1_eval_cfg(monkeypatch).env.eval
+    cfg.max_episode_steps = 1
+    info = SimpleNamespace(hardware_infos=[_robot_info(G1RobotConfig(0))])
+    with closing(RealWorldEnv(cfg, 1, 0, 1, info)) as env:
+        synthetic = env.get_warmup_observation()
+        assert synthetic["extra_view_images"].shape == (1, 2, 320, 448, 3)
+        assert not synthetic["main_images"].any()
+        assert synthetic["states"].shape == (1, 35)
+        assert not g1_bench.inputs
+        with pytest.raises(gym.error.ResetNeeded):
+            env.get_hold_actions()
+        env.reset()
+        env.chunk_step(np.ones((1, 3, 40), dtype=np.float32))
+        assert len(g1_bench.inputs) == 1
+
+
+@pytest.mark.parametrize(("width", "pivot"), [(14, True), (21, True), (40, False)])
+def test_g1_joint_layouts(g1_bench, width, pivot):
+    from rlinf.envs.real.unitree_g1 import G1JointEnv
+    from rlinf.robotics import G1RobotConfig
+
+    with G1JointEnv(
+        {"action_dim": width, "enable_pivot": pivot},
+        None,
+        _robot_info(G1RobotConfig(0)),
+        0,
+    ) as env:
+        env.reset()
+        assert env.get_hold_action().shape == (width,)
+        row = np.arange(width, dtype=np.float32)
+        assert not env.step(row)[3]
+        targets = g1_bench.inputs[-1][0]
+        np.testing.assert_array_equal(targets["action.right_ee_rpy"], row[6:12])
+        np.testing.assert_allclose(targets["action.left_gripper"], [4.2])
+        if width == 21:
+            np.testing.assert_array_equal(targets["action.pivot"], row[14:])
+        else:
+            assert "action.pivot" not in targets
+
+
+@pytest.mark.parametrize(
+    "failure", ["camera", "ik", "tau", "dds", "dex1", "nan", "shape"]
+)
+def test_g1_fault_latches_until_reset(g1_bench, failure):
+    from rlinf.envs.real.unitree_g1 import G1JointEnv
+    from rlinf.robotics import G1RobotConfig
+
+    with G1JointEnv({}, None, _robot_info(G1RobotConfig(0)), 0) as env:
+        env.reset()
+        a = env.get_hold_action()
+        g1_bench.failure = failure
+        bad = np.full_like(a, np.nan) if failure == "nan" else a
+        _, _, _, truncated, info = env.step(bad[:21] if failure == "shape" else bad)
+        assert truncated and info["fault_truncated"] and info["fault"]
+        count = len(g1_bench.inputs)
+        g1_bench.failure = None
+        assert env.step(a)[3]
+        assert len(g1_bench.inputs) == count
+        env.reset()
+        assert not env.step(a)[3]
+
+
+def test_g1_requires_confirmation_and_stops_during_rollout_stall(g1_bench, tmp_path):
+    from rlinf.envs.real.unitree_g1 import G1JointEnv
+    from rlinf.robotics import G1RobotConfig
+
+    info = _robot_info(G1RobotConfig(0))
+    with pytest.raises(ValueError, match="operator_confirm_file"):
+        G1JointEnv({"dry_run": False}, None, info, 0)
+    path = tmp_path / "arm"
+    path.write_text("READY")
+    os.utime(path, (1, 1))
+    cfg = {"dry_run": False, "operator_confirm_file": str(path), "command_timeout": 0.2}
+    with G1JointEnv(cfg, None, info, 0) as env, ThreadPoolExecutor(1) as pool:
+        reset = pool.submit(env.reset)
+        try:
+            for _ in range(30):
+                if reset.done():
+                    break
+                time.sleep(0.02)
+                path.write_text("READY")
+            reset.result(timeout=1)
+        finally:
+            if not reset.done():
+                env.request_stop()
+        assert g1_bench.options["writable"]
+        assert not env.step(env.get_hold_action())[3]
+        assert len(g1_bench.sent) == 1
+        assert g1_bench.stopped.wait(2)
+        assert env.step(env.get_hold_action())[3]
+        assert len(g1_bench.sent) == 1
+
+
+def test_g1_failed_connection_releases_dds(g1_bench):
+    from rlinf.robotics import G1RobotConfig, build_robot
+
+    robot = build_robot("UnitreeG1", config=G1RobotConfig(0))
+    g1_bench.failure = "startup"
+    with pytest.raises(TimeoutError, match="missing lowstate"):
+        robot.connect()
+    assert g1_bench.closed == ["robot", "dds", "dds"]
+    g1_bench.failure = None
+    robot.connect()
+    robot.disconnect()
+    robot.disconnect()
+    assert g1_bench.closed.count("robot") == 2
+
+
+def test_g1_rtc_stops_before_repeating_mobile_base_velocity(g1_bench, monkeypatch):
+    import asyncio
+    import inspect
+
+    from rlinf.data.schema.embodied_types import RTCActionResponse
+    from rlinf.envs.real import RealWorldEnv
+    from rlinf.robotics import G1RobotConfig
+    from rlinf.workers.env.rtc_env_worker import RTCEnvWorker
+
+    cfg = _g1_eval_cfg(monkeypatch)
+    cfg.runner.rtc.enabled = True
+    cfg.runner.rtc.min_exec_horizon = 1
+    worker = object.__new__(RTCEnvWorker)
+    worker.should_stop = False
+    worker._eval_future = None
+    worker.cfg = cfg
+    worker.eval_rollout_epoch = 1
+    worker.eval_chunk_pause_seconds = 0
+    worker.model_cfg = cfg.rollout.model
+    worker.eval_assignment = SimpleNamespace(cfg=cfg.env.eval)
+    worker.send_rtc_request = lambda *a, **kw: None
+    responses = iter(
+        [
+            SimpleNamespace(
+                done=lambda: True, wait=lambda: RTCActionResponse(actions=None)
+            ),
+            SimpleNamespace(
+                done=lambda: True,
+                wait=lambda: RTCActionResponse(actions=torch.ones((1, 2, 40))),
+            ),
+            SimpleNamespace(done=lambda: False),
+        ]
+    )
+    worker.recv_rtc_response = lambda *a, **kw: next(responses)
+    info = SimpleNamespace(hardware_infos=[_robot_info(G1RobotConfig(0))])
+    with closing(RealWorldEnv(cfg.env.eval, 1, 0, 1, info)) as env:
+        worker.eval_env_list = [env]
+        with pytest.raises(TimeoutError, match="exhausted"):
+            asyncio.run(inspect.unwrap(RTCEnvWorker.evaluate)(worker, None, None))
+        assert len(g1_bench.inputs) == 2
+        assert env.step(np.ones((1, 40)))[3].all()
+
+        # An interrupted bootstrap must not block shutdown on a missing peer.
+        def interrupt(*args, **kwargs):
+            worker.should_stop = True
+            return SimpleNamespace(done=lambda: False)
+
+        worker.recv_rtc_response = interrupt
+        assert (
+            asyncio.run(inspect.unwrap(RTCEnvWorker.evaluate)(worker, None, None)) == {}
+        )
+        assert len(g1_bench.inputs) == 2

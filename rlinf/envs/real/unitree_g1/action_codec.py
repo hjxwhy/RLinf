@@ -1,0 +1,58 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Absolute G1 end-effector actions in joint and full WBC layouts."""
+
+import numpy as np
+
+from rlinf.robotics.parts.base import Action
+
+
+def decode_action(action: np.ndarray, width: int, enable_pivot: bool) -> Action:
+    """Select the command fields, skipping predicted leg joints and base in WBC."""
+    action = np.asarray(action, dtype=np.float32)
+    if action.shape != (width,) or not np.isfinite(action).all():
+        raise ValueError(f"Expected {width} finite G1 action values, got {action}.")
+    targets = {
+        "action.left_ee_rpy": action[:6],
+        "action.right_ee_rpy": action[6:12],
+        "action.left_gripper": action[12:13].clip(0, 4.2),
+        "action.right_gripper": action[13:14].clip(0, 4.2),
+    }
+    if enable_pivot and width != 14:
+        targets["action.pivot"] = action[-7:]
+    return targets
+
+
+def hold_action(state: np.ndarray, width: int, height: float) -> np.ndarray:
+    """Hold measured FK poses and Dex1 positions with zero base velocity."""
+    action = np.zeros(width, np.float32)
+    for start, dest in ((0, 0), (9, 6)):
+        action[dest : dest + 3] = state[start : start + 3]
+        # The six rotation entries are the first two columns of Rz Ry Rx.
+        x, y = state[start + 3 : start + 9].reshape(2, 3)
+        z = np.cross(x, y)
+        action[dest + 3 : dest + 6] = (
+            np.arctan2(y[2], z[2]),
+            np.arctan2(-x[2], np.hypot(x[0], x[1])),
+            np.arctan2(x[1], x[0]),
+        )
+    action[12:14] = state[18:20]
+    if width == 40:
+        action[14:29] = state[20:]
+        action[32] = height
+    if width != 14:
+        action[-4:-1] = state[[32, 34, 33]]
+        action[-1] = height
+    return action

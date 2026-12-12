@@ -5278,6 +5278,31 @@ def test_every_shipped_robot_runs_on_faked_sdks():
     assert failed == []
 
 
+def test_g1_camera_views_and_dual_arm_share_one_connection():
+    from filelock import Timeout
+    from robot_mocks import mocked_sdks
+
+    from rlinf.robotics import G1RobotConfig, build_robot
+
+    with mocked_sdks():
+        config = G1RobotConfig(node_rank=0)
+        robot = build_robot("UnitreeG1", config=config)
+        cameras = robot.parts_of_type(Camera)
+        assert set(cameras) == {
+            "body.cam_left_high",
+            "body.cam_left_wrist",
+            "body.cam_right_wrist",
+        }
+        assert robot.owners() == [robot.child("body", Arm)]
+        robot.connect()
+        try:
+            with pytest.raises(Timeout):
+                build_robot("UnitreeG1", config=config).connect()
+            assert all(camera.is_ready() for camera in cameras.values())
+        finally:
+            robot.disconnect()
+
+
 def test_lekiwi_base_drives_and_reads_back_velocity():
     from robot_mocks import mocked_sdks
 

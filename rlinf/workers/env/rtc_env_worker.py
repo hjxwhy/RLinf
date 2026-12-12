@@ -14,7 +14,7 @@
 
 """Real-Time Control (RTC) env worker for embodied evaluation.
 
-This subclass overrides :meth:`evaluate` so that actions are executed
+This subclass overrides the evaluation loop so that actions are executed
 step-by-step while the next action chunk is requested asynchronously from the
 rollout worker, hiding inference latency behind control execution.
 """
@@ -36,7 +36,9 @@ from rlinf.data.schema.embodied_types import (
 from rlinf.envs import SupportedEnvType
 from rlinf.envs.action_utils import prepare_actions
 from rlinf.envs.layout import EnvLayout
+from rlinf.envs.utils import get_env_attr
 from rlinf.scheduler import Channel
+from rlinf.scheduler.collective import AsyncRouteWork
 from rlinf.workers.env.env_worker import EnvWorker
 
 
@@ -128,6 +130,16 @@ class RTCEnvWorker(EnvWorker):
         )
         if async_op:
             return work
+        return work.wait()
+
+    def _wait_for_response(
+        self, work: AsyncRouteWork, cooperative: bool
+    ) -> RTCActionResponse | None:
+        """Let closing an env interrupt an outstanding rollout receive."""
+        while cooperative and not work.done():
+            if self.should_stop:
+                return None
+            time.sleep(0.001)
         return work.wait()
 
     def _copy_rtc_obs(self, obs):
@@ -225,7 +237,12 @@ class RTCEnvWorker(EnvWorker):
         )
         return self._maybe_rewrite_eval_chunk_gripper(chunk_actions)
 
-    def evaluate(self, input_channel: Channel, rollout_channel: Channel):
+    def _evaluate(
+        self,
+        input_channel: Channel,
+        rollout_channel: Channel,
+        cooperative: bool = False,
+    ) -> dict[str, torch.Tensor]:
         """Run real-time-control evaluation.
 
         Args:
@@ -233,6 +250,7 @@ class RTCEnvWorker(EnvWorker):
                 rollout worker.
             rollout_channel: Channel used to send RTC requests to the rollout
                 worker.
+            cooperative: Stop the robot before waiting for pending replans.
         """
         rtc_cfg = self.cfg.runner.get("rtc", {})
         min_exec_horizon = int(rtc_cfg.get("min_exec_horizon", 2))
@@ -245,10 +263,17 @@ class RTCEnvWorker(EnvWorker):
             self.cfg.runner.get("stop_eval_on_keyboard_success", False)
         )
 
-        for eval_rollout_epoch in range(self.eval_rollout_epoch):
-            self.eval_env_list[stage_id].is_start = True
-
-            extracted_obs, infos = self.eval_env_list[stage_id].reset()
+        first_epoch = -1 if self.eval_assignment.cfg.get("warmup_policy", False) else 0
+        env = self.eval_env_list[stage_id]
+        for eval_rollout_epoch in range(first_epoch, self.eval_rollout_epoch):
+            if cooperative and self.should_stop:
+                return {}
+            if eval_rollout_epoch < 0:
+                extracted_obs = get_env_attr(env, "get_warmup_observation")()
+                infos = {}
+            else:
+                env.is_start = True
+                extracted_obs, infos = env.reset()
             env_output = EnvOutput(
                 obs=extracted_obs,
                 final_obs=(
@@ -274,9 +299,14 @@ class RTCEnvWorker(EnvWorker):
                 ),
                 mode="eval",
             )
-            rtc_response: RTCActionResponse = self.recv_rtc_response(
-                input_channel, mode="eval", async_op=False
+            rtc_response = self._wait_for_response(
+                self.recv_rtc_response(input_channel, mode="eval", async_op=True),
+                cooperative,
             )
+            if rtc_response is None:
+                return {}
+            if eval_rollout_epoch < 0:
+                continue
             current_chunk_actions = self._prepare_rtc_actions(rtc_response)
             current_chunk_index = 0
             current_chunk_len = current_chunk_actions.shape[1]
@@ -285,6 +315,8 @@ class RTCEnvWorker(EnvWorker):
 
             max_eval_steps = self.cfg.env.eval.max_steps_per_rollout_epoch
             while episode_step < max_eval_steps:
+                if cooperative and self.should_stop:
+                    return {}
                 if self.eval_chunk_pause_seconds > 0:
                     step_start = time.time()
 
@@ -297,6 +329,17 @@ class RTCEnvWorker(EnvWorker):
                     current_chunk_index = observed_delay_steps
                     pending_rtc_response = None
                     chunk_id = rtc_response.chunk_id
+
+                if current_chunk_index >= current_chunk_len and rtc_cfg.get(
+                    "stop_on_chunk_exhaustion", False
+                ):
+                    # Repeating a velocity command would keep a mobile base moving.
+                    if cooperative:
+                        get_env_attr(self.eval_env_list[stage_id], "request_stop")()
+                    raise TimeoutError(
+                        f"RTC chunk {chunk_id} exhausted after {current_chunk_len} steps "
+                        "without a fresh action."
+                    )
 
                 if (
                     pending_rtc_response is None
@@ -351,8 +394,11 @@ class RTCEnvWorker(EnvWorker):
                 if episode_done:
                     break
 
+            if cooperative:
+                get_env_attr(self.eval_env_list[stage_id], "request_stop")()
             if pending_rtc_response is not None:
-                pending_rtc_response.wait()
+                if self._wait_for_response(pending_rtc_response, cooperative) is None:
+                    return {}
                 pending_rtc_response = None
 
             if not episode_done:

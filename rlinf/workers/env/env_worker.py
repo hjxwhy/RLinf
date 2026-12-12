@@ -1439,14 +1439,23 @@ class EnvWorker(Worker):
                 )
                 if callable(set_budget):
                     set_budget(eval_budget_steps)
-        for eval_rollout_epoch in range(self.eval_rollout_epoch):
-            if not self.eval_assignment.cfg.auto_reset or eval_rollout_epoch == 0:
+        first_epoch = -1 if self.eval_assignment.cfg.get("warmup_policy", False) else 0
+        for eval_rollout_epoch in range(first_epoch, self.eval_rollout_epoch):
+            if cooperative and self.should_stop:
+                return {}
+            warming_up = eval_rollout_epoch < 0
+            if not self.eval_assignment.cfg.auto_reset or eval_rollout_epoch <= 0:
                 for stage_id in range(self.stage_num):
-                    self.eval_env_list[stage_id].is_start = True
-                    self.eval_prev_done[stage_id] = torch.zeros(
-                        self.eval_num_envs_per_stage, dtype=torch.bool
-                    )
-                    extracted_obs, infos = self.eval_env_list[stage_id].reset()
+                    env = self.eval_env_list[stage_id]
+                    if warming_up:
+                        extracted_obs = get_env_attr(env, "get_warmup_observation")()
+                        infos = {}
+                    else:
+                        env.is_start = True
+                        self.eval_prev_done[stage_id] = torch.zeros(
+                            self.eval_num_envs_per_stage, dtype=torch.bool
+                        )
+                        extracted_obs, infos = env.reset()
                     env_output = EnvOutput(
                         obs=extracted_obs,
                         final_obs=(
@@ -1469,7 +1478,7 @@ class EnvWorker(Worker):
                     )
 
             eval_epoch_done = False
-            for eval_step in range(self.n_eval_chunk_steps):
+            for eval_step in range(1 if warming_up else self.n_eval_chunk_steps):
                 for stage_id in range(self.stage_num):
                     action_work = self.recv_from(
                         group_name=self.cfg.rollout.group_name,
@@ -1489,6 +1498,8 @@ class EnvWorker(Worker):
                     if cooperative and self.should_stop:
                         return {}
                     action_payload = action_work.wait()
+                    if warming_up:
+                        continue
                     raw_chunk_actions = self._consume_action_payload(
                         action_payload,
                         self.eval_env_list[stage_id],
@@ -1549,7 +1560,8 @@ class EnvWorker(Worker):
                 if eval_epoch_done:
                     break
 
-            self.finish_rollout(mode="eval")
+            if not warming_up:
+                self.finish_rollout(mode="eval")
         for stage_id in range(self.stage_num):
             if self.eval_enable_offload:
                 get_env_attr(self.eval_env_list[stage_id], "offload")()

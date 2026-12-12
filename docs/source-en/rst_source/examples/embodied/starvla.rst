@@ -229,10 +229,14 @@ Reference curves (using the model from
    :width: 95%
    :align: center
 
+.. _unitree-qwen-mmdit:
+
 Run Unitree QwenMMDiT Inference
 -------------------------------
 
 RLinf includes the QwenMMDiT policy and Unitree whole-body controller (WBC) adapter. You can skip the StarVLA checkout for this model.
+
+On the robot node, follow :doc:`Unitree G1 setup <unitree_g1>` to install Mink, MuJoCo and the Unitree SDK. Install the model dependencies below on the GPU node.
 
 Select ``model/starvla_qwen_mmdit.yaml``. Set ``model_path`` to the safetensors file in the run's ``checkpoints/`` directory and ``unnorm_key`` to the dataset whose statistics match your inputs.
 

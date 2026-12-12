@@ -107,6 +107,13 @@ Compare what each robot guide covers before choosing a platform.
      - ✓
      - —
      - :doc:`SO-101 Guide <embodied/so101>`
+   * - Unitree G1
+     - ✓
+     - —
+     - Episode
+     - Inference
+     - —
+     - :doc:`Unitree G1 Guide <embodied/unitree_g1>`
    * - UR5e
      - ✓
      - ✓
@@ -210,6 +217,12 @@ Integrated bimanual and wheeled humanoid systems for whole-body teleoperation an
       :link-type: doc
 
       Run hardware checks, whole-body PICO VR teleoperation, and joint-reach RL on the Robbyant R2 wheeled humanoid.
+
+   .. grid-item-card:: Unitree G1
+      :link: embodied/unitree_g1
+      :link-type: doc
+
+      Install the robot dependencies, verify dual-arm IK offline, and run a read-only QwenMMDiT evaluation.
 
    .. grid-item-card:: XSquare Turtle2
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/xsquare_turtle2_arm_small.jpg

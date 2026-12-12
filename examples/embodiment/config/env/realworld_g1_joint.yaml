@@ -1,0 +1,42 @@
+env_type: real
+setup_ros: false
+# Complete a synthetic policy request before starting the command timeout.
+warmup_policy: true
+total_num_envs: 1
+auto_reset: false
+early_stop_on_done: true
+stop_on_done: true
+ignore_terminations: false
+reward_mode: raw
+wrap_obs_mode: simple
+seed: 0
+group_size: 1
+use_fixed_reset_state_ids: false
+max_steps_per_rollout_epoch: 300
+max_episode_steps: 300
+rollout_epoch: 1
+teleop: none
+main_image_key: cam_left_high
+video_cfg:
+  save_video: false
+  info_on_video: true
+  video_base_dir: ${runner.logger.log_path}/video/eval
+
+init_params:
+  id: G1JointEnv-v1
+  num_envs: null
+
+override_cfg:
+  task_description: Pick up the object
+  # 40 includes predicted leg joints and a second copy of the base command.
+  action_dim: 40
+  enable_pivot: true
+  control_hz: 30
+  command_timeout: 0.5
+  camera_max_age: 0.25
+  # Dummy uses synthetic observations. Dry run reads hardware and solves IK.
+  is_dummy: false
+  dry_run: true
+  # Writable episodes require a fresh file containing READY after each reset
+  # prompt on the robot node. The operator manages the FSM separately.
+  operator_confirm_file: null

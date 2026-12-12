@@ -217,10 +217,14 @@ StarVLA 推理输出动作块 ``[B, T, D_action]``，其中 ``T = actor.model.nu
    :width: 95%
    :align: center
 
+.. _unitree-qwen-mmdit:
+
 运行 Unitree QwenMMDiT 推理
 ---------------------------
 
 RLinf 已内置 QwenMMDiT 推理代码和 Unitree 全身控制器（WBC）适配器。使用该模型时可以跳过克隆 StarVLA 仓库的步骤。
+
+在机器人节点上，按 :doc:`Unitree G1 双节点部署 <unitree_g1>` 的说明安装 Mink、MuJoCo 和 Unitree SDK。以下模型依赖在 GPU 节点上安装。
 
 选择 ``model/starvla_qwen_mmdit.yaml``，将 ``model_path`` 设为训练目录下 ``checkpoints/`` 中的 safetensors 文件，用 ``unnorm_key`` 选择归一化统计量与输入匹配的数据集。
 

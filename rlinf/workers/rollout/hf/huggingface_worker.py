@@ -1780,6 +1780,7 @@ class MultiStepRolloutWorker(Worker):
                     lambda spec: (
                         spec.cfg.rollout_epoch
                         * spec.chunk_steps(self.model_cfg.num_action_chunks)
+                        + int(spec.cfg.get("warmup_policy", False))
                     ),
                 )
                 while any(any(left.values()) for left in requests_left.values()):

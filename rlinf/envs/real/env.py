@@ -16,7 +16,7 @@ import copy
 import os
 import pathlib
 import time
-from functools import partial
+from functools import cache, partial
 from typing import Any, Mapping, Optional, OrderedDict, Union
 
 import gymnasium as gym
@@ -104,6 +104,8 @@ class RealWorldEnv(gym.Env):
         from rlinf.envs.real import load_tasks
 
         load_tasks()
+        if self.cfg.get("setup_ros", True):
+            RealWorldEnv.realworld_setup()
         env = gym.make(
             id=self.cfg.init_params.id,
             override_cfg=override_cfg,
@@ -115,8 +117,9 @@ class RealWorldEnv(gym.Env):
         return env
 
     @staticmethod
+    @cache
     def realworld_setup() -> None:
-        """Run node-level setup before creating real-world environments.
+        """Run ROS setup once per process for environments that use it.
 
         The setup is serialized because ROS permits only one core per node.
         Existing ROS core processes are stopped before environments start.
@@ -306,6 +309,16 @@ class RealWorldEnv(gym.Env):
             self._reset_metrics()
         return extracted_obs, infos
 
+    def get_warmup_observation(self) -> Observation:
+        """Batch synthetic policy inputs without resetting or stepping a robot."""
+        sample = self.env.envs[0].get_wrapper_attr("get_warmup_observation")()
+        return self._wrap_obs(
+            {
+                section: {key: value[None] for key, value in fields.items()}
+                for section, fields in sample.items()
+            }
+        )
+
     def _wrap_obs(self, raw_obs: Mapping[str, Any]) -> Observation:
         """Convert batched raw observations to the runner representation."""
         obs = {}
@@ -399,6 +412,9 @@ class RealWorldEnv(gym.Env):
             )
 
         dones = terminations | truncations
+        # A synchronous chunk can extend past the episode boundary.
+        if self.cfg.get("stop_on_done", False) and dones.any():
+            self.request_stop()
         _auto_reset = auto_reset and self.auto_reset
         if dones.any() and _auto_reset:
             obs, infos = self._handle_auto_reset(dones, obs, infos)

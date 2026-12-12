@@ -1,0 +1,213 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Synchronous, per-frame G1 joint control for RLinf evaluation."""
+
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import gymnasium as gym
+import numpy as np
+
+from rlinf.envs.real.utils.config import get_hardware_config
+from rlinf.robotics import G1Robot, G1RobotConfig, RobotInfo
+from rlinf.robotics.parts.arms.unitree_g1 import CAMERAS, IMAGE_SHAPE, G1Connection
+from rlinf.scheduler import WorkerInfo
+from rlinf.utils.logging import get_logger
+
+from .action_codec import decode_action, hold_action
+
+Observation = dict[str, dict[str, np.ndarray]]
+
+
+@dataclass
+class G1JointEnvConfig:
+    """Select 14-D fixed, 21-D pivot, or 40-D WBC policy actions."""
+
+    task_description: str = "Pick up the object"
+    action_dim: int = 40
+    enable_pivot: bool = True
+    control_hz: float = 30.0
+    command_timeout: float = 0.5
+    camera_max_age: float = 0.25
+    is_dummy: bool = False
+    dry_run: bool = True
+    operator_confirm_file: str | None = None
+
+
+class G1JointEnv(gym.Env):
+    """Execute one absolute motion target at a time under manual FSM control."""
+
+    def __init__(
+        self,
+        override_cfg: dict[str, Any],
+        worker_info: WorkerInfo | None,
+        robot_info: RobotInfo[G1RobotConfig] | None,
+        env_idx: int,
+    ) -> None:
+        """Build on the assigned robot node. Dummy runs never open hardware."""
+        cfg = self.config = G1JointEnvConfig(**override_cfg)
+        if cfg.action_dim not in (14, 21, 40):
+            raise ValueError(
+                f"Expected a 14, 21 or 40-D G1 action, got {cfg.action_dim}."
+            )
+        if not 0 < cfg.control_hz <= 30 or cfg.command_timeout <= 1 / cfg.control_hz:
+            raise ValueError(
+                f"Expected 0 < control_hz <= 30 with timeout longer than one tick, got {cfg.control_hz} Hz and {cfg.command_timeout} s."
+            )
+        if not cfg.dry_run and (cfg.is_dummy or not cfg.operator_confirm_file):
+            raise ValueError(
+                "Writable G1 control requires real hardware and operator_confirm_file."
+            )
+        self.task_description = cfg.task_description
+        self.action_space = gym.spaces.Box(
+            -np.inf, np.inf, (cfg.action_dim,), np.float32
+        )
+        self.observation_space = gym.spaces.Dict(
+            {
+                "state": gym.spaces.Dict(
+                    {"proprio": gym.spaces.Box(-np.inf, np.inf, (35,), np.float32)}
+                ),
+                "frames": gym.spaces.Dict(
+                    {
+                        key: gym.spaces.Box(0, 255, IMAGE_SHAPE, np.uint8)
+                        for key in CAMERAS
+                    }
+                ),
+            }
+        )
+        self._stopped = threading.Event()
+        self._last_obs: Observation | None = None
+        self._fault: str | None = None
+        self._robot: G1Robot | None = None
+        if not cfg.is_dummy:
+            hardware = get_hardware_config(G1RobotConfig, robot_info, is_dummy=False)
+            self._robot = G1Robot.build(
+                config=hardware,
+                dry_run=cfg.dry_run,
+                command_timeout=cfg.command_timeout,
+                camera_max_age=cfg.camera_max_age,
+            )
+            self._body = self._robot.child("body", G1Connection)
+            self._robot.connect()
+
+    def get_warmup_observation(self) -> Observation:
+        """Build a synthetic sample without starting the command watchdog."""
+        state = np.zeros(35, np.float32)
+        state[:9] = [0.3, 0.15, 0.1, 1, 0, 0, 0, 1, 0]
+        state[9:18] = [0.3, -0.15, 0.1, 1, 0, 0, 0, 1, 0]
+        frames = {key: np.zeros(IMAGE_SHAPE, np.uint8) for key in CAMERAS}
+        return {"state": {"proprio": state}, "frames": frames}
+
+    def _get_observation(self) -> Observation:
+        if self.config.is_dummy:
+            return self.get_warmup_observation()
+        body = self._robot.get_observation()["body"]
+        frames = {key: body[key]["frame"] for key in CAMERAS}
+        return {"state": {"proprio": body["proprio"]}, "frames": frames}
+
+    def _confirm(self) -> None:
+        path = Path(self.config.operator_confirm_file)
+        start = time.time_ns()
+        get_logger().info(
+            "G1 ready. Confirm the manual FSM locally by creating %s.", path
+        )
+        while not self._stopped.is_set():
+            try:
+                if (
+                    path.stat().st_mtime_ns >= start
+                    and path.read_text().strip() == "READY"
+                ):
+                    path.unlink()
+                    return
+            except FileNotFoundError:
+                pass
+            self._stopped.wait(0.1)
+        raise KeyboardInterrupt("G1 stopped before operator confirmation.")
+
+    def reset(
+        self, *, seed: int | None = None, options: dict[str, Any] | None = None
+    ) -> tuple[Observation, dict[str, Any]]:
+        """Require fresh operator confirmation for each writable episode."""
+        super().reset(seed=seed)
+        self._stopped.clear()
+        self._fault = None
+        self._last_obs = None
+        try:
+            if self._robot is not None:
+                self._body.stop()
+                if not self.config.dry_run:
+                    self._confirm()
+                self._body.reset()
+            self._last_obs = self._get_observation()
+        except Exception:
+            self.request_stop()
+            raise
+        self._next_tick = time.monotonic()
+        return self._last_obs, {}
+
+    def get_hold_action(self, fallback: np.ndarray | None = None) -> np.ndarray:
+        """Use current measurements even when the last policy target was moving."""
+        if self._last_obs is None:
+            raise gym.error.ResetNeeded("Reset G1 before requesting a hold pose.")
+        if self.config.is_dummy:
+            state = self._last_obs["state"]["proprio"]
+            height = 0.74
+        else:
+            state = self._body.read_proprio()
+            height = self._body.height
+        return hold_action(state, self.config.action_dim, height)
+
+    def step(
+        self, action: np.ndarray
+    ) -> tuple[Observation, float, bool, bool, dict[str, Any]]:
+        """Latch faults through the rest of the chunk and return the last good frame."""
+        if self._last_obs is None:
+            raise gym.error.ResetNeeded("Reset G1 before stepping.")
+        self._stopped.wait(max(0.0, self._next_tick - time.monotonic()))
+        if not self._stopped.is_set():
+            self._next_tick = time.monotonic() + 1 / self.config.control_hz
+            try:
+                targets = decode_action(
+                    action, self.config.action_dim, self.config.enable_pivot
+                )
+                if self._robot is not None:
+                    self._body.send_action(targets)
+                self._last_obs = self._get_observation()
+            except Exception as exc:
+                self._fault = str(exc)
+                self.request_stop()
+                get_logger().error("G1 episode interrupted: %s", exc)
+        stopped = self._stopped.is_set()
+        info = {"fault_truncated": stopped}
+        if self._fault is not None:
+            info["fault"] = self._fault
+        return self._last_obs, 0.0, False, stopped, info
+
+    def request_stop(self) -> None:
+        """Interrupt the rate wait and disallow new targets until reset."""
+        self._stopped.set()
+        if self._robot is not None:
+            self._body.stop()
+
+    def close(self) -> None:
+        """Stop the publisher before releasing DDS and camera resources."""
+        self._stopped.set()
+        if self._robot is not None:
+            self._robot.disconnect()

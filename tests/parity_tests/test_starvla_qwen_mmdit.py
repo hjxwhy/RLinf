@@ -150,6 +150,8 @@ def test_unitree_wbc_inference_matches_starvla():
     batch["task_descriptions"] = (
         first["task_descriptions"] + second["task_descriptions"]
     )
+    # RealWorldEnv stacks the left and right wrists as extra camera views.
+    batch["extra_view_images"] = batch.pop("wrist_images")
     torch.manual_seed(811)
     actions, result = policy.predict_action_batch(batch)
     assert actions.shape == (2, cfg.num_action_chunks, cfg.action_dim)
@@ -182,7 +184,10 @@ def test_unitree_vllm_backbone_and_actions():
     changed_state = dict(first, states=first["states"] + 0.1)
     # Reuse the second prompt and RTC graph with different pixels and a shorter prefix.
     changed_cameras = dict(
-        second, main_images=first["main_images"], wrist_images=first["wrist_images"]
+        second,
+        main_images=first["main_images"],
+        wrist_images=None,
+        extra_view_images=first["wrist_images"],
     )
     observations = (first, second, batch, changed_state, changed_cameras)
     delays = (0, 4, 0, 0, 2)

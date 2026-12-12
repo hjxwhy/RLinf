@@ -1,0 +1,312 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Local G1 DDS, camera stream, and measured-state inverse kinematics."""
+
+from __future__ import annotations
+
+import threading
+import time
+from contextlib import ExitStack
+from typing import TYPE_CHECKING
+
+import numpy as np
+from filelock import FileLock
+
+from rlinf.utils.logging import get_logger
+
+from ..base import Action, Features, Observation, RobotPart
+from ..views import MethodCamera
+from .base import Arm
+
+if TYPE_CHECKING:
+    from ...robots.unitree_g1 import G1RobotConfig
+
+CAMERAS = {
+    "cam_left_high": "observation.images.head_stereo_left",
+    "cam_left_wrist": "observation.images.wrist_left",
+    "cam_right_wrist": "observation.images.wrist_right",
+}
+IMAGE_SHAPE = (320, 448, 3)
+STATE_FIELDS = {
+    "left_ee_6d": 9,
+    "right_ee_6d": 9,
+    "left_gripper": 1,
+    "right_gripper": 1,
+    "lower_body": 15,
+}
+
+
+def _vector(value: np.ndarray, width: int, name: str) -> np.ndarray:
+    arr = np.asarray(value)
+    if arr.shape != (width,) or not np.isfinite(arr).all():
+        raise ValueError(f"Expected {width} finite values for {name}, got {arr}.")
+    return arr
+
+
+def _arms(state: Observation, suffix: str = "") -> np.ndarray:
+    return np.concatenate(
+        [
+            _vector(state[f"observation.state.{side}_arm{suffix}"], 7, side)
+            for side in ("left", "right")
+        ]
+    )
+
+
+class G1Connection(Arm):
+    """Drive both arms as one unit because IK and DDS share a whole-body command."""
+
+    def __init__(
+        self,
+        config: G1RobotConfig,
+        dry_run: bool,
+        command_timeout: float,
+        camera_max_age: float,
+    ) -> None:
+        """Keep the connection local to the worker allocated this robot."""
+        if not (
+            0 < command_timeout < float("inf") and 0 < camera_max_age < float("inf")
+        ):
+            raise ValueError(
+                f"Expected positive finite timeouts, got {command_timeout}, {camera_max_age}."
+            )
+        self.config = config
+        self.dry_run = dry_run
+        self.timeout = command_timeout
+        self.camera_max_age = camera_max_age
+        self._gate = threading.Condition()
+        self._deadline: float | None = None
+        self._shutdown = False
+
+    @property
+    def parts(self) -> dict[str, RobotPart]:
+        """Expose each camera as a view of the same combined JPEG."""
+        return {name: MethodCamera(self, "read_camera", name) for name in CAMERAS}
+
+    def read_camera(self, name: str) -> np.ndarray:
+        """Read the RGB frame for one camera from the current snapshot."""
+        return self.read_state()[name]
+
+    @property
+    def observation_features(self) -> Features:
+        """Describe the ordered FK, gripper and lower-body state."""
+        return {"proprio": {"shape": (35,), "dtype": np.float32}}
+
+    @property
+    def action_features(self) -> Features:
+        """Describe absolute XYZ/RPY targets, Dex1 positions and optional pivot."""
+        return {
+            f"action.{name}": {"shape": (width,), "dtype": np.float32}
+            for name, width in (
+                ("left_ee_rpy", 6),
+                ("right_ee_rpy", 6),
+                ("left_gripper", 1),
+                ("right_gripper", 1),
+                ("pivot", 7),
+            )
+        }
+
+    def _open(self) -> ExitStack:
+        from g1_deploy.joint.ik import WBC_IK
+        from g1_deploy.joint.robot import JointRobot
+        from g1_deploy.smpl.robot import ImageStream
+
+        cfg = self.config
+        self._ik = WBC_IK
+        with ExitStack() as stack:
+            stack.enter_context(
+                FileLock(f"/tmp/rlinf-g1-{cfg.domain_id}.lock", timeout=0)
+            )
+            self._robot = JointRobot(
+                net=cfg.net,
+                domain_id=cfg.domain_id,
+                manage_fsm=False,
+                live_grippers=True,
+                writable=not self.dry_run,
+            )
+            # JointRobot.close only restores the FSM. Its DDS channels have
+            # separate lifetimes and must be closed before a reconnect.
+            grippers = self._robot.grippers
+            for channel in (
+                self._robot._publisher,
+                self._robot._subscriber,
+                *grippers._subscribers.values(),
+                *grippers._publishers.values(),
+            ):
+                stack.callback(channel.Close)
+            stack.callback(self._robot.close)
+            self._robot.wait_ready()
+            self._camera = ImageStream(
+                cfg.image_server,
+                cfg.image_port,
+                resize=IMAGE_SHAPE[1::-1],
+                max_age=self.camera_max_age,
+            )
+            stack.callback(self._camera.close)
+            self._camera.read()
+            self._shutdown = False
+            self._watchdog = threading.Thread(
+                target=self._watch, name="G1Watchdog", daemon=True
+            )
+            self._watchdog.start()
+            return stack.pop_all()
+
+    def _release(self, device: ExitStack) -> None:
+        with self._gate:
+            self._shutdown = True
+            self._gate.notify_all()
+        self._watchdog.join()
+        device.close()
+
+    def _closing(self) -> None:
+        self.stop()
+
+    def _watch(self) -> None:
+        with self._gate:
+            while not self._shutdown:
+                if self._deadline is None:
+                    self._gate.wait()
+                    continue
+                remaining = self._deadline - time.monotonic()
+                if remaining > 0:
+                    self._gate.wait(remaining)
+                    continue
+                get_logger().error("G1 command deadline expired. Reset required.")
+                try:
+                    self.stop()
+                except RuntimeError:
+                    get_logger().exception("G1 failed to send the stop command.")
+
+    def stop(self) -> None:
+        """Latch the stop before asking the local controller to stop the pivot."""
+        with self._gate:
+            if self._deadline is None:
+                return
+            self._deadline = None
+            if self.dry_run or not self._published:
+                return
+            # The vendor stop reuses the last arm command. Never replay it
+            # without fresh lowstate feedback.
+            try:
+                self._robot.arm_state_observation()
+            except TimeoutError:
+                get_logger().error("G1 lowstate expired. Suppressing further writes.")
+                return
+            self._robot.prepare_fsm_restore()
+
+    def _check_running(self) -> None:
+        with self._gate:
+            if self._deadline is None or time.monotonic() >= self._deadline:
+                self.stop()
+                raise TimeoutError(
+                    "G1 command stream stopped or expired. Reset required."
+                )
+
+    def reset(self) -> None:
+        """Warm up the solver at the measured pose and discard its filter history."""
+        from g1_deploy.joint.kinematics import FIXED_PIVOT, rot6d_to_rpy
+
+        self.stop()
+        state = self._robot.live_observation()
+        q = _arms(state)
+        lower = state["observation.state.lower_body"]
+        poses = []
+        for side in ("left", "right"):
+            ee = state[f"observation.state.{side}_ee_6d"]
+            poses.append(np.concatenate([ee[:3], rot6d_to_rpy(ee[3:])]))
+        self._ik.reset(q)
+        count = self._ik.fallback_count_waist
+        self._ik.solve_base_ik_adaptive_waist(*poses, lower, lower[12:15], q)
+        self._ik.reset(q)
+        if self._ik.fallback_count_waist != count:
+            raise RuntimeError("G1 IK returned a fallback during warmup.")
+        self.height = float(FIXED_PIVOT[-1])
+        with self._gate:
+            self._published = False
+            self._deadline = time.monotonic() + self.timeout
+            self._gate.notify_all()
+
+    def read_proprio(self) -> np.ndarray:
+        """Pack the 35 model inputs in checkpoint order."""
+        state = self._robot.live_observation()
+        return np.concatenate(
+            [
+                _vector(state[f"observation.state.{name}"], size, name)
+                for name, size in STATE_FIELDS.items()
+            ]
+        ).astype(np.float32)
+
+    def get_observation(self) -> Observation:
+        """Read the arm state shared with the three camera views."""
+        return {"proprio": self.read_state()["proprio"]}
+
+    def get_state(self) -> Observation:
+        """Return RGB views and a fresh FK observation."""
+        images = self._camera.read(timeout=self.camera_max_age)
+        obs = {"proprio": self.read_proprio()}
+        for key, source in CAMERAS.items():
+            image = images[source]
+            if image.shape != IMAGE_SHAPE or image.dtype != np.uint8:
+                raise ValueError(
+                    f"Expected {source} uint8 {IMAGE_SHAPE}, got {image.dtype} {image.shape}."
+                )
+            obs[key] = np.ascontiguousarray(image[..., ::-1])
+        return obs
+
+    def send_action(self, action: Action) -> Observation:
+        """Solve against this tick's feedback and reject stale or failed solves."""
+        from g1_deploy.joint.kinematics import xyzrpy_action_to_all_actions
+
+        self._check_running()
+        try:
+            self._robot.grippers.observation()
+            state = self._robot.arm_state_observation()
+            measured_at = time.monotonic()
+            count = self._ik.fallback_count_waist
+            solved = xyzrpy_action_to_all_actions(
+                action,
+                current_lr_arm_q=_arms(state),
+                current_lr_arm_dq=_arms(state, "_dq"),
+                current_lower_body=_vector(
+                    state["observation.state.live_lower_body"], 15, "lower_body"
+                ),
+            )
+            if self._ik.fallback_count_waist != count:
+                raise RuntimeError("G1 IK returned a fallback instead of a solution.")
+            for key, width in (
+                ("left_arm", 7),
+                ("right_arm", 7),
+                ("tau", 14),
+                ("pivot", 7),
+                ("left_gripper", 1),
+                ("right_gripper", 1),
+            ):
+                _vector(solved[f"action.{key}"], width, key)
+            self._camera.read(timeout=self.camera_max_age)
+            if time.monotonic() - measured_at > 0.25:
+                raise TimeoutError(
+                    "G1 solve exceeded the 250 ms lowstate validity window."
+                )
+            with self._gate:
+                self._check_running()
+                if not self.dry_run:
+                    self._robot.arm_state_observation()
+                    self._published = True
+                    self._robot.publish_action(solved)
+                self.height = float(solved["action.pivot"][-1])
+                self._deadline = time.monotonic() + self.timeout
+            return solved
+        except Exception:
+            self.stop()
+            raise

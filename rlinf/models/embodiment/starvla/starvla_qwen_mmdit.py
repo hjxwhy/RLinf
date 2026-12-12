@@ -135,6 +135,8 @@ class QwenMMDiTPolicy(torch.nn.Module, BasePolicy):
 
         head_images = _array(env_obs["main_images"])
         wrists = env_obs.get("wrist_images")
+        if wrists is None:
+            wrists = env_obs.get("extra_view_images")
         views = [head_images]
         if wrists is not None:
             wrists = _array(wrists)

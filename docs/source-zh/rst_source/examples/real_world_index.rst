@@ -107,6 +107,13 @@
      - ✓
      - —
      - :doc:`SO-101 指南 <embodied/so101>`
+   * - Unitree G1
+     - ✓
+     - —
+     - Episode
+     - 推理
+     - —
+     - :doc:`Unitree G1 指南 <embodied/unitree_g1>`
    * - UR5e
      - ✓
      - ✓
@@ -210,6 +217,12 @@
       :link-type: doc
 
       在 Robbyant R2 轮式人形机器人上运行硬件检查、全身 PICO VR 遥操作与关节到达 RL。
+
+   .. grid-item-card:: Unitree G1
+      :link: embodied/unitree_g1
+      :link-type: doc
+
+      安装机器人节点依赖，离线验证双臂 IK，再用 QwenMMDiT 做只读评估。
 
    .. grid-item-card:: XSquare Turtle2
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/xsquare_turtle2_arm_small.jpg
