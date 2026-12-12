@@ -635,6 +635,7 @@ class MultiStepRolloutWorker(Worker):
         if model_type in [
             SupportedModel.OPENPI,
             SupportedModel.PI0_FAST,
+            SupportedModel.STARVLA_QWEN_MMDIT,
             SupportedModel.EVO1,
             SupportedModel.MLP_POLICY,
             SupportedModel.GR00T,

@@ -19,10 +19,6 @@ from __future__ import annotations
 from typing import Any, Optional
 
 import torch
-from deployment.model_server.tools.image_tools import to_pil_preserve
-from starVLA.training.trainer_utils.trainer_tools import (
-    resize_images as resize_images,
-)
 
 from rlinf.models.embodiment.qwen_vl.npu_patchify import (
     qwen_vl_supports_device_images,
@@ -161,6 +157,11 @@ def build_base_vlm_inputs(
         and vlm_type not in ("florence",)
     ):
         return build_device_vlm_inputs(starvla_model, examples, iface)
+
+    from deployment.model_server.tools.image_tools import to_pil_preserve
+    from starVLA.training.trainer_utils.trainer_tools import (
+        resize_images as resize_images,
+    )
 
     batch_images = [to_pil_preserve(example["image"]) for example in examples]
     instructions = [example["lang"] for example in examples]

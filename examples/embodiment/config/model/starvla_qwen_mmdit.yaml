@@ -1,0 +1,16 @@
+model_type: starvla_qwen_mmdit
+# Path to the safetensors file in the starVLA run's checkpoints directory.
+model_path: ???
+precision: bf16
+is_lora: false
+add_value_head: false
+# Flat Unitree WBC action (the checkpoint's internal action width is 54).
+action_dim: 40
+num_action_chunks: 30
+unnorm_key: unitree_g1_jidi_fullbody_v1
+image_size: [320, 448]
+backbone_backend: eager
+# Python interpreter with vLLM 0.23. Defaults to the policy interpreter.
+vllm_python: null
+vllm_gpu_memory_utilization: 0.28
+vllm_max_model_len: 2048

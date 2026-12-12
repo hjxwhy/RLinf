@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Real-Time Control (RTC) env worker for real-world OpenPI evaluation.
+"""Real-Time Control (RTC) env worker for embodied evaluation.
 
 This subclass overrides :meth:`evaluate` so that actions are executed
 step-by-step while the next action chunk is requested asynchronously from the
@@ -59,10 +59,10 @@ class RTCEnvWorker(EnvWorker):
         rtc_cfg = self.cfg.runner.get("rtc", {})
         if not rtc_cfg.get("enabled", False):
             return
-        assert str(self.cfg.actor.model.model_type) == "openpi", (
-            "RTC real-world evaluation is currently integrated for the "
-            "openpi policy path."
-        )
+        if self.model_cfg.model_type not in {"openpi", "starvla_qwen_mmdit"}:
+            raise ValueError(
+                f"RTC evaluation requires openpi or starvla_qwen_mmdit, got {self.model_cfg.model_type}."
+            )
         assert self.stage_num == 1, (
             "RTC real-world evaluation currently supports a single pipeline stage."
         )

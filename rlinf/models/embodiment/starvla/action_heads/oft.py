@@ -19,10 +19,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import torch
-from deployment.model_server.tools.image_tools import to_pil_preserve
-from starVLA.training.trainer_utils.trainer_tools import (
-    resize_images as starvla_resize_images,
-)
 from torch.distributions.normal import Normal
 
 from ..utils import data_pipeline as data_pipeline_utils
@@ -68,6 +64,11 @@ def _build_oft_vlm_inputs(
         return build_device_vlm_inputs(
             starvla_model, examples, vlm_interface, instructions=instructions
         )
+    from deployment.model_server.tools.image_tools import to_pil_preserve
+    from starVLA.training.trainer_utils.trainer_tools import (
+        resize_images as starvla_resize_images,
+    )
+
     batch_images = [to_pil_preserve(example["image"]) for example in examples]
     train_obs_image_size = get_train_image_size(starvla_model)
     if train_obs_image_size:
