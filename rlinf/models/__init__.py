@@ -263,6 +263,11 @@ def _register_builtin_models():
 
         return get_model(cfg, torch_dtype)
 
+    def _build_starvla_qwen_mmdit(cfg: DictConfig, torch_dtype):
+        from rlinf.models.embodiment.starvla.starvla_qwen_mmdit import get_model
+
+        return get_model(cfg, torch_dtype)
+
     def _build_dreamzero(cfg: DictConfig, torch_dtype):
         from rlinf.models.embodiment.dreamzero import get_model
 
@@ -443,6 +448,9 @@ def _register_builtin_models():
         _build_starvla,
         category="embodied",
         force=True,
+    )
+    register_model(
+        SupportedModel.STARVLA_QWEN_MMDIT.value, _build_starvla_qwen_mmdit, force=True
     )
     register_model(
         SupportedModel.DREAMZERO.value,

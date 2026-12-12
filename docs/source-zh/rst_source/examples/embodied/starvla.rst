@@ -216,3 +216,49 @@ StarVLA 推理输出动作块 ``[B, T, D_action]``，其中 ``T = actor.model.nu
    :alt: LIBERO Spatial StarVLA baseline result curve
    :width: 95%
    :align: center
+
+运行 Unitree QwenMMDiT 推理
+---------------------------
+
+RLinf 已内置 QwenMMDiT 推理代码和 Unitree 全身控制器（WBC）适配器。使用该模型时可以跳过克隆 StarVLA 仓库的步骤。
+
+选择 ``model/starvla_qwen_mmdit.yaml``，将 ``model_path`` 设为训练目录下 ``checkpoints/`` 中的 safetensors 文件，用 ``unnorm_key`` 选择归一化统计量与输入匹配的数据集。
+
+请保留训练目录下的 ``config.yaml`` 和 ``dataset_statistics.json``，并确保 rollout 进程能访问 ``config.yaml`` 中 ``framework.qwenvl.base_vlm`` 指定的 Qwen3-VL 模型。
+
+第 90000 步的 checkpoint 使用 Transformers 5.5.3。如果 RLinf 环境固定使用 Transformers 4，请在启动 rollout 的终端中进入 RLinf 根目录，运行以下命令。推理会复用 ``.venv`` 中已有的 PyTorch、FlashAttention 2 和 vLLM 0.23。
+
+.. code-block:: bash
+
+   uv pip install --python .venv/bin/python --target .venv/lib/starvla --no-deps \
+     transformers==5.5.3 huggingface-hub==1.15.0 peft==0.18.1 diffusers==0.35.2 \
+     httpx==0.28.1 typer==0.25.1
+   export PYTHONPATH="$PWD/.venv/lib/starvla${PYTHONPATH:+:$PYTHONPATH}"
+
+.. list-table::
+   :header-rows: 1
+
+   * - 字段
+     - 格式
+   * - ``main_images`` 和 ``wrist_images``
+     - 头部图像形状为 (B, H, W, 3)，左右腕部图像形状为 (B, 2, H, W, 3)，先左后右。图像均采用 uint8 RGB 格式。
+   * - ``task_descriptions``
+     - 每条样本一条文字指令。
+   * - ``states``
+     - 35 个值，依次为左右末端位姿（xyz 位置和六维旋转）、左右夹爪、左腿、右腿和腰部关节。
+   * - WBC 动作
+     - 40 个值，按服务端字段顺序排列，依次为左右末端位姿（xyz 位置和 RPY 欧拉角）、左右夹爪、下半身关节、底盘指令和 pivot。
+
+常规评估每次预测一个新动作块。使用经过 RTC 训练的权重时，将 ``runner.rtc.enabled`` 设为 ``True`` 即可启用异步重规划。第 90000 步的 checkpoint 每次预测 1 秒的动作，共 30 步，按 30 Hz 执行。重规划时最多沿用上一块中 10 个待执行的动作，并将其换算到当前观测的坐标系。
+
+将 ``rollout.model.backbone_backend`` 设为 ``vllm``，即可在 rollout 的 GPU 上用 vLLM 运行 Qwen3-VL，权重来自 rollout 使用的 checkpoint。将 ``rollout.model.vllm_python`` 留空即可复用 rollout 的 Python 解释器。
+
+如果 vLLM 需要不同的 PyTorch 版本，将 ``rollout.model.vllm_python`` 设为已安装 RLinf、vLLM 0.23 和 Transformers 5.5.3 的 Python 解释器绝对路径。该环境还需安装 checkpoint 指定的视觉注意力后端，第 90000 步的模型使用 FlashAttention 2。
+
+批大小为 1 时，启动控制循环前，先按实际相机布局，用不同长度的指令预热模型。首次请求会加载骨干网络。每次遇到新的 token 数，模型都会为常规推理和 RTC 推理分别录制 CUDA 图，最多缓存四种长度。
+
+将 ``STARVLA_MMDIT_CHECKPOINT`` 设为第 90000 步的权重文件路径，在 RLinf 根目录运行以下命令，即可用预先保存的 WBC 服务输出验证常规推理和 RTC 推理。该命令还会在同一环境中比较 vLLM 与 eager 推理的逐 token 特征和最终动作。
+
+.. code-block:: bash
+
+   STARVLA_VLLM_PYTHON="$PWD/.venv/bin/python" uv run --no-sync python -m pytest -q tests/parity_tests/test_starvla_qwen_mmdit.py

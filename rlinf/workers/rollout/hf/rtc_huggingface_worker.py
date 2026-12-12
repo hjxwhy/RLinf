@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Real-Time Control (RTC) rollout worker for real-world OpenPI evaluation.
+"""Real-Time Control (RTC) rollout worker for embodied evaluation.
 
 This subclass overrides :meth:`evaluate` to serve RTC bootstrap/replan
-requests from the env worker, applying flow-matching guidance so each new
-action chunk stays consistent with the unexecuted tail of the previous one.
+requests from the env worker, conditioning each new
+action chunk on the unexecuted tail of the previous one.
 """
 
 import time
@@ -26,7 +26,11 @@ import torch
 from omegaconf.omegaconf import DictConfig
 from tqdm import tqdm
 
-from rlinf.data.schema.embodied_types import RTCActionResponse, RTCRequest
+from rlinf.data.schema.embodied_types import (
+    RTCActionResponse,
+    RTCGuidanceContext,
+    RTCRequest,
+)
 from rlinf.envs import SupportedEnvType
 from rlinf.scheduler import Channel, Worker
 from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
@@ -43,6 +47,7 @@ class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
     def __init__(self, cfg: DictConfig):
         super().__init__(cfg)
         self._rtc_eval_model_actions: torch.Tensor | None = None
+        self._rtc_eval_anchor: torch.Tensor | None = None
         rtc_cfg = self.cfg.runner.get("rtc", {})
         self.inject_delay_ms = float(rtc_cfg.get("inject_delay_ms", 0.0))
         self.fixed_delay_steps = int(rtc_cfg.get("fixed_delay_steps", 0))
@@ -54,6 +59,7 @@ class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
             self.reload_model()
 
         self._rtc_eval_model_actions = None
+        self._rtc_eval_anchor = None
 
         pbar = tqdm(desc="Evaluating RTC Rollout", disable=(self._rank != 0))
         try:
@@ -73,7 +79,7 @@ class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
 
     @Worker.timer("predict_rtc")
     def _predict_rtc(self, rtc_request: RTCRequest) -> RTCActionResponse:
-        """Run one OpenPI inference for a bootstrap or replanning RTC request."""
+        """Run policy inference for a bootstrap or replanning RTC request."""
         if self.eval_chunk_pause_seconds > 0 or self.inject_delay_ms > 0:
             start_time = time.time()
         rtc_context = None
@@ -82,14 +88,11 @@ class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
             rtc_request.request_type == "replan"
             and self._rtc_eval_model_actions is not None
         ):
-            from rlinf.models.embodiment.openpi.sampling.rtc_guidance import (
-                RTCGuidanceContext,
-            )
-
             rtc_context = RTCGuidanceContext(
                 prev_model_actions=self._rtc_eval_model_actions,
                 executed_horizon=rtc_request.executed_horizon,
                 delay_steps=rtc_request.predicted_delay_steps,
+                prev_anchor=self._rtc_eval_anchor,
             )
             guidance_applied = True
 
@@ -128,14 +131,18 @@ class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
         model_actions = result.get("model_actions")
         if isinstance(model_actions, np.ndarray):
             model_actions = torch.from_numpy(model_actions)
-        if model_actions is not None:
-            self._rtc_eval_model_actions = model_actions.detach().cpu().contiguous()
+        self._rtc_eval_model_actions = (
+            model_actions.detach().cpu().contiguous()
+            if model_actions is not None
+            else None
+        )
+        self._rtc_eval_anchor = result.get("rtc_anchor")
 
         return RTCActionResponse(
             actions=actions.detach().cpu().contiguous(),
             model_actions=self._rtc_eval_model_actions,
             chunk_id=rtc_request.chunk_id,
-            guidance_applied=guidance_applied,
+            guidance_applied=result.get("guidance_applied", guidance_applied),
         )
 
     async def recv_rtc_request(self, input_channel: Channel) -> RTCRequest:

@@ -115,7 +115,6 @@ rollout:
     openpi_data:
       norm_stats_path: /path/to/norm_stats.json  # Replace: norm stats from the SFT dataset
 
-# RTCEnvWorker checks this even though eval loads rollout.model.
 actor:
   model:
     model_type: openpi

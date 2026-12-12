@@ -22,29 +22,12 @@ sampler; the Euler loop below is the vendored-Pi0 implementation.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
 
 import torch
 
+from rlinf.data.schema.embodied_types import RTCGuidanceContext
 from rlinf.models.embodiment.openpi.modules.model import preprocess_observation
 from rlinf.models.embodiment.openpi.sampling import rl_sampler
-
-
-@dataclass
-class RTCGuidanceContext:
-    """RTC context passed from rollout runtime to the OpenPI sampler."""
-
-    prev_model_actions: torch.Tensor | None = None  # [B, H, A_model]
-    executed_horizon: int = 0
-    delay_steps: int = 0
-
-    def get_prev_remaining(self) -> torch.Tensor | None:
-        if self.prev_model_actions is None:
-            return None
-        executed_horizon = int(max(self.executed_horizon, 0))
-        if executed_horizon >= self.prev_model_actions.shape[1]:
-            return None
-        return self.prev_model_actions[:, executed_horizon:, :]
 
 
 def build_rtc_target_and_mask(

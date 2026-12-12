@@ -1941,6 +1941,24 @@ class PolicyInput:
 # Real-time correction transport messages.
 
 
+@dataclass
+class RTCGuidanceContext:
+    """Previous model-space chunk and its optional observation anchor."""
+
+    prev_model_actions: torch.Tensor | None = None  # [B, H, A_model]
+    executed_horizon: int = 0
+    delay_steps: int = 0
+    prev_anchor: torch.Tensor | None = None  # [B, state_dim]
+
+    def get_prev_remaining(self) -> torch.Tensor | None:
+        if self.prev_model_actions is None:
+            return None
+        executed_horizon = int(max(self.executed_horizon, 0))
+        if executed_horizon >= self.prev_model_actions.shape[1]:
+            return None
+        return self.prev_model_actions[:, executed_horizon:, :]
+
+
 @dataclass(kw_only=True)
 class RTCRequest:
     """Real-time correction request sent from the env worker to rollout."""
@@ -2164,6 +2182,7 @@ __all__ = [
     "LeRobotFrame",
     "EnvOutput",
     "PolicyInput",
+    "RTCGuidanceContext",
     "RTCRequest",
     "RTCActionResponse",
     "batch_format",
