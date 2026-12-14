@@ -7,7 +7,6 @@ RLinf is a distributed reinforcement learning framework for embodied and agentic
 ## Working with a human submitter
 
 - A human submits and answers for every change. Push, open or edit PRs and issues, and post review comments only when the user asks for that action and has seen the content.
-- Before starting a fix or feature, search open PRs and issues for the same work (`gh pr list --repo RLinf/RLinf --search "<keywords>"`) and tell the user about any overlap.
 - When a requirement is ambiguous or a constraint blocks the change, stop and ask. Do not leave `TODO(agent)` or similar placeholders in code; record known limitations in the PR description.
 - Report results as they are: which tests ran, on what hardware, and which failed or were skipped. State in the PR description that an AI assistant was used.
 
