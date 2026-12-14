@@ -8273,8 +8273,9 @@ def test_g1_failed_connection_releases_dds(g1_bench):
 
 
 @pytest.mark.parametrize("delay", [None, 1, 2, "send_failure"])
+@pytest.mark.parametrize("nodes", [1, 2])
 def test_g1_rtc_stops_before_repeating_mobile_base_velocity(
-    g1_bench, monkeypatch, delay
+    g1_bench, monkeypatch, delay, nodes
 ):
     import asyncio
     import inspect
@@ -8282,10 +8283,13 @@ def test_g1_rtc_stops_before_repeating_mobile_base_velocity(
     from rlinf.data.schema.embodied_types import RTCActionResponse
     from rlinf.envs.real import RealWorldEnv
     from rlinf.robotics import G1RobotConfig
+    from rlinf.scheduler import Channel
     from rlinf.scheduler.collective import AsyncRouteWork
+    from rlinf.scheduler.worker import WorkerAddress, build_route_channel_key
     from rlinf.workers.env.rtc_env_worker import RTCEnvWorker
 
     cfg = _g1_eval_cfg(monkeypatch)
+    cfg.cluster.num_nodes = nodes
     cfg.runner.rtc.enabled = True
     cfg.runner.rtc.min_exec_horizon = 1
     worker = object.__new__(RTCEnvWorker)
@@ -8297,10 +8301,24 @@ def test_g1_rtc_stops_before_repeating_mobile_base_velocity(
     worker.model_cfg = cfg.rollout.model
     worker.eval_assignment = SimpleNamespace(cfg=cfg.env.eval)
     requests = []
+    lookups = []
+    worker._rank = 0
+    worker._world_size = 1
+    worker._worker_address = WorkerAddress(cfg.env.group_name, 0)
 
-    def send(*, channel, data, async_op, **kwargs):
-        channel.append(data)
-        assert async_op == (data.request_type == "replan")
+    def lookup(address):
+        lookups.append(address.root_group_name)
+        return SimpleNamespace(group_world_size=1)
+
+    worker._worker_manager = SimpleNamespace(get_worker_info=lookup)
+    env_group, rollout_group = cfg.env.group_name, cfg.rollout.group_name
+
+    def send(item, *, key, async_op):
+        assert key == build_route_channel_key(
+            env_group, rollout_group, 0, 0, "eval_rtc", 0
+        )
+        requests.append(item)
+        assert async_op == (item.request_type == "replan")
         if not async_op:
             return None
 
@@ -8309,9 +8327,6 @@ def test_g1_rtc_stops_before_repeating_mobile_base_velocity(
                 raise ConnectionError("RTC send failed")
 
         return AsyncRouteWork([], acknowledge)
-
-    worker.send_to = send
-    worker.recv_from = lambda *, channel, **kw: next(channel)
 
     def chunk(chunk_id, velocities):
         actions = torch.ones((1, len(velocities), 40))
@@ -8336,17 +8351,39 @@ def test_g1_rtc_stops_before_repeating_mobile_base_velocity(
             )
         )
     responses.append(SimpleNamespace(done=lambda: False))
+    replies = iter(responses)
+
+    def receive(*, key, async_op):
+        assert key == build_route_channel_key(
+            rollout_group, env_group, 0, 0, "eval_rtc", 0
+        )
+        assert async_op
+        return next(replies)
+
+    channel_in = SimpleNamespace(name="Env", get=receive)
+    channel_out = SimpleNamespace(name="Rollout", put=send)
+    endpoints = {"Env": channel_in, "Rollout": channel_out}
+
+    def connect(name, current_worker):
+        assert current_worker is None
+        return endpoints[name]
+
+    monkeypatch.setattr(Channel, "connect", staticmethod(connect))
+    if nodes > 1:
+        channel_in = SimpleNamespace(name="Env")
+        channel_out = SimpleNamespace(name="Rollout")
     evaluate = inspect.unwrap(RTCEnvWorker.evaluate)
     info = SimpleNamespace(hardware_infos=[_robot_info(G1RobotConfig(0))])
     with closing(RealWorldEnv(cfg.env.eval, 1, 0, 1, info)) as env:
         worker.eval_env_list = [env]
         if delay == "send_failure":
             with pytest.raises(ConnectionError, match="RTC send failed"):
-                asyncio.run(evaluate(worker, iter(responses), requests))
+                asyncio.run(evaluate(worker, channel_in, channel_out))
             assert len(g1_bench.inputs) == 2
             return
         with pytest.raises(TimeoutError, match="exhausted"):
-            asyncio.run(evaluate(worker, iter(responses), requests))
+            asyncio.run(evaluate(worker, channel_in, channel_out))
+        assert lookups == [rollout_group] * (2 * len(requests))
         velocities = [targets["action.pivot"][0] for targets, _ in g1_bench.inputs]
         np.testing.assert_allclose(velocities, expected)
         horizons = [r.executed_horizon for r in requests if r.request_type == "replan"]
@@ -8358,6 +8395,64 @@ def test_g1_rtc_stops_before_repeating_mobile_base_velocity(
             worker.should_stop = True
             return SimpleNamespace(done=lambda: False)
 
-        worker.recv_from = interrupt
-        assert asyncio.run(evaluate(worker, iter(()), requests)) == {}
+        endpoints["Env"].get = interrupt
+        assert asyncio.run(evaluate(worker, channel_in, channel_out)) == {}
         assert len(g1_bench.inputs) == len(expected)
+
+
+def test_g1_eval_session_rejoin_isolates_rtc_history():
+    import asyncio
+
+    from rlinf.data.schema.embodied_types import RTCRequest
+    from rlinf.scheduler import AcceleratorType
+    from rlinf.workers.rollout.hf.rtc_huggingface_worker import (
+        RTCMultiStepRolloutWorker,
+    )
+    from rlinf.workers.rollout.session_server.proxy import EmbodiedInferRequest
+
+    class Policy:
+        def predict_action_batch(self, env_obs, mode, rtc_context):
+            value = env_obs["states"]
+            if rtc_context is not None:
+                torch.testing.assert_close(rtc_context.prev_model_actions, value - 1)
+                torch.testing.assert_close(rtc_context.prev_anchor, value - 1)
+            return value, {"model_actions": value, "rtc_anchor": value}
+
+    rollout = object.__new__(RTCMultiStepRolloutWorker)
+    rollout._accelerator_type = AcceleratorType.NO_ACCEL
+    rollout._timer_metrics = {}
+    rollout.cfg = OmegaConf.create({"env": {"eval": {"env_type": "real"}}})
+    rollout.inject_delay_ms = rollout.eval_chunk_pause_seconds = 0
+    rollout.hf_model = Policy()
+    rollout._eval_sessions = {}
+
+    def predict(rank, key, value, chunk):
+        req = EmbodiedInferRequest(
+            req_id=str(value),
+            caller_rank=rank,
+            resp_key=key,
+            mode="eval",
+            rtc_request=RTCRequest(
+                obs={"states": torch.tensor([value])},
+                request_type="replan" if chunk else "bootstrap",
+                chunk_id=chunk,
+            ),
+        )
+        response = rollout._predict_eval_request(req, rollout._eval_sessions[rank])
+        assert response.req_id == req.req_id
+        assert response.rtc_response.chunk_id == chunk
+        assert response.rtc_response.guidance_applied == (chunk > 0)
+
+    asyncio.run(rollout.open_eval_session(0, "A"))
+    asyncio.run(rollout.open_eval_session(1, "B"))
+    predict(0, "A", 1, 0)
+    predict(1, "B", 10, 0)
+    predict(0, "A", 2, 1)
+    predict(1, "B", 11, 1)
+    asyncio.run(rollout.open_eval_session(1, "B2"))
+    asyncio.run(rollout.close_eval_session(1, "B"))
+    with pytest.raises(ValueError, match="after None"):
+        predict(1, "B2", 12, 2)
+    predict(1, "B2", 20, 0)
+    predict(0, "A", 3, 2)
+    predict(1, "B2", 21, 1)

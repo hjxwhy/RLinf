@@ -16,9 +16,18 @@ import signal
 import sys
 import time
 import typing
+from queue import SimpleQueue
 
-from rlinf.scheduler import Channel
+from rlinf.config import use_eval_sessions
+from rlinf.scheduler import (
+    Channel,
+    Cluster,
+    FlexiblePlacementStrategy,
+    NodePlacementStrategy,
+    PlacementStrategy,
+)
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
+from rlinf.scheduler.manager import WorkerAddress, WorkerManager
 from rlinf.utils.distributed import ScopedTimer
 from rlinf.utils.logging import get_logger
 from rlinf.utils.metric_logger import MetricLogger
@@ -48,6 +57,7 @@ class EmbodiedEvalRunner:
         self._session_stopped = False
         self._session_serve_handles: list[Handle] = []
         self.env = env
+        self._joins: SimpleQueue[PlacementStrategy] = SimpleQueue()
 
         # Data channels
         if self.session_server is None:
@@ -73,6 +83,10 @@ class EmbodiedEvalRunner:
         env_proxy_bound = False
         try:
             rollout_handle = self.rollout.init_worker()
+            if use_eval_sessions(self.cfg):
+                self.env.set_failover_mode(False)
+                rollout_handle.wait()
+                return
             session_handle = (
                 self.session_server.init_worker()
                 if self.session_server is not None
@@ -115,7 +129,124 @@ class EmbodiedEvalRunner:
 
         return wait_with_session_server(handle, self._session_serve_handles)
 
+    def add_eval_workers(self, placement: PlacementStrategy) -> None:
+        """Queue an env group expansion on the driver during robot evaluation."""
+        if not use_eval_sessions(self.cfg):
+            raise ValueError("Adding robots requires decoupled real-world evaluation.")
+        self._joins.put(placement)
+
+    def _discover_eval_nodes(self, seen: dict[int, str], occupied: set[int]) -> None:
+        """Admit explicitly selected node ranks once per Ray node incarnation."""
+        allowed = self.cfg.runner.get("eval_node_ranks", [])
+        if not allowed:
+            return
+        cluster = Cluster()
+        env_group = self.cfg.cluster.component_placement.env.node_group
+        group = cluster.get_node_group(env_group)
+        nodes = cluster.get_node_group("node")
+        for index, node in enumerate(nodes.nodes):
+            rank = node.node_rank
+            if rank not in allowed or not node.alive or seen.get(rank) == node.ray_id:
+                continue
+            if rank in occupied:
+                seen.setdefault(rank, node.ray_id)
+                continue
+            if group.ignore_hardware:
+                placement = NodePlacementStrategy([index], "node")
+            elif rank in group.node_ranks:
+                hardware = group.local_hardware_ranks[group.node_ranks.index(rank)]
+                if len(hardware) != 1:
+                    self.logger.warning(
+                        f"Expected one robot on node {rank}, found {len(hardware)}."
+                    )
+                    seen[rank] = node.ray_id
+                    continue
+                placement = FlexiblePlacementStrategy([hardware], group.label)
+            else:
+                continue
+            seen[rank] = node.ray_id
+            self.add_eval_workers(placement)
+
+    def _evaluate_sessions(self) -> dict[str, float]:
+        """Track individual evaluations so a failed rank cannot stop its peers."""
+        jobs = {}
+        started = {}
+        seen_nodes = {}
+        next_discovery = 0.0
+        results = []
+        manager = WorkerManager.get_proxy()
+        rollout_ranks = sorted(w.rank for w in self.rollout.worker_info_list)
+        self.rollout.ensure_evaluate_service(
+            input_channel=self.rollout_channel,
+            output_channel=self.env_channel,
+            sessions=True,
+        ).wait()
+        try:
+            while True:
+                for rank, (handle, target, key) in list(jobs.items()):
+                    if not handle.done():
+                        continue
+                    result = handle.wait()[0]
+                    self.rollout.execute_on(target).close_eval_session(rank, key).wait()
+                    self.env_channel.remove_key(key)
+                    del jobs[rank]
+                    if result is None:
+                        self.logger.warning(
+                            f"Env {rank} disconnected during evaluation."
+                        )
+                    else:
+                        results.append(result)
+                        self.logger.info(f"Env {rank} completed evaluation.")
+
+                while not self._joins.empty():
+                    try:
+                        self.env.scale_up(self._joins.get_nowait())
+                    except Exception as exc:
+                        self.logger.warning(f"Failed to join evaluation: {exc!r}")
+
+                for worker in list(self.env.worker_info_list):
+                    rank = worker.rank
+                    if rank in jobs or (rank in started and started[rank][0] is worker):
+                        continue
+                    info = manager.get_worker_info(
+                        WorkerAddress(self.cfg.env.group_name, rank)
+                    )
+                    if info is None or not info.alive:
+                        continue
+                    key = f"eval:{rank}:{info.unique_id}"
+                    target = rollout_ranks[rank % len(rollout_ranks)]
+                    self.rollout.execute_on(target).open_eval_session(rank, key).wait()
+                    handle = self.env.execute_on(rank).evaluate_session(
+                        self.env_channel, self.rollout_channel, key, target
+                    )
+                    jobs[rank] = handle, target, key
+                    started[rank] = worker, info.cluster_node_rank
+                    self.logger.info(
+                        f"Env {rank} joined rollout {target} with session {key}."
+                    )
+                if time.monotonic() >= next_discovery:
+                    self._discover_eval_nodes(
+                        seen_nodes, {started[rank][1] for rank in jobs}
+                    )
+                    next_discovery = time.monotonic() + 1.0
+                if not jobs and self._joins.empty():
+                    break
+                time.sleep(0.05)
+        finally:
+            try:
+                if jobs:
+                    self.env.close_eval_envs().wait()
+            finally:
+                self.rollout.stop_evaluate_service().wait()
+                for _, _, key in jobs.values():
+                    self.env_channel.remove_key(key)
+        if not results:
+            raise RuntimeError("All robot workers exited before completing evaluation.")
+        return compute_evaluate_metrics(results)
+
     def evaluate(self):
+        if use_eval_sessions(self.cfg):
+            return self._evaluate_sessions()
         if self.session_server is None:
             # Channel direction convention (names follow the receiver, not the sender):
             #   rollout_channel: env -> rollout  (env sends obs/RTC requests, rollout receives)

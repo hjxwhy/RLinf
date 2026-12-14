@@ -27,6 +27,7 @@ from rlinf.algorithms.prefix_off_policy.config import (
     is_gate_trace_enabled,
     is_prefix_off_policy_loss,
 )
+from rlinf.config import use_eval_sessions
 from rlinf.data.schema.embodied_types import (
     ActionPayload,
     EnvOutput,
@@ -50,6 +51,7 @@ from rlinf.utils.nested_dict_process import (
 )
 from rlinf.utils.obs_compression import compress_obs, is_compression_enabled
 from rlinf.utils.placement import EmbodiedComponentPlacement
+from rlinf.workers.rollout.hf.eval_session import EvalClient
 
 
 class EnvWorker(Worker):
@@ -83,6 +85,7 @@ class EnvWorker(Worker):
     collect_final_values = True
     should_stop = False
     _session_proxy = None
+    _eval_client: EvalClient | None = None
 
     def __init__(self, cfg: DictConfig):
         Worker.__init__(self)
@@ -212,7 +215,11 @@ class EnvWorker(Worker):
             self.enable_online_lerobot = False
         if self.enable_eval:
             self.eval_num_envs_per_stage = (
-                self.cfg.env.eval.total_num_envs // self._world_size // self.stage_num
+                1
+                if use_eval_sessions(cfg)
+                else self.cfg.env.eval.total_num_envs
+                // self._world_size
+                // self.stage_num
             )
             self.eval_batch_size = self.cfg.env.eval.total_num_envs // self.stage_num
         self.n_train_chunk_steps = 0
@@ -267,12 +274,12 @@ class EnvWorker(Worker):
         self._trajectory_step = global_step
 
     def init_worker(self):
-        # This is a barrier to ensure all envs' initial setup upon import is done
-        # Essential for RealWorld env to ensure initial ROS node setup is done
-        self.broadcast(
-            True,
-            groups=[(self._group_name, list(range(self._world_size)))],
-        )
+        # A late joiner cannot enter a startup barrier with robots already running.
+        if not use_eval_sessions(self.cfg):
+            self.broadcast(
+                True,
+                groups=[(self._group_name, list(range(self._world_size)))],
+            )
 
         self.update_env_cfg()
 
@@ -1549,6 +1556,27 @@ class EnvWorker(Worker):
             )
         )
 
+    async def evaluate_session(
+        self,
+        input_channel: Channel,
+        rollout_channel: Channel,
+        key: str,
+        rollout_rank: int,
+    ) -> dict[str, torch.Tensor]:
+        """Run one robot independently of the other env workers' lifetimes."""
+        self._eval_client = EvalClient(
+            self._rank, key, rollout_rank, rollout_channel, input_channel
+        )
+        try:
+            self.init_worker()
+            return await self.evaluate(input_channel, rollout_channel)
+        finally:
+            try:
+                await self.close_eval_envs()
+            finally:
+                await self._eval_client.aclose()
+                self._eval_client = None
+
     @Worker.timer("evaluate")
     async def evaluate(
         self,
@@ -1562,7 +1590,7 @@ class EnvWorker(Worker):
                 "Channel evaluation requires both input_channel and rollout_channel, "
                 f"got input_channel={input_channel!r}, rollout_channel={rollout_channel!r}."
             )
-            if not self.supports_cooperative_stop():
+            if self._eval_client is None and not self.supports_cooperative_stop():
                 result = self._evaluate(input_channel, rollout_channel)
             else:
                 self._eval_future = asyncio.get_running_loop().run_in_executor(
@@ -1582,21 +1610,19 @@ class EnvWorker(Worker):
                     self._eval_future = None
         return result
 
+    def _set_eval_budget(self, steps_per_epoch: int) -> None:
+        for env in self.eval_env_list:
+            set_budget = get_env_attr(env, "set_eval_budget_steps")
+            if callable(set_budget):
+                set_budget(self.eval_rollout_epoch * steps_per_epoch)
+
     async def _evaluate_with_proxy(self):
         eval_metrics = defaultdict(list)
         early_stop_on_done = self.eval_assignment.cfg.get("early_stop_on_done", False)
         if self.eval_rollout_epoch > 0:
-            eval_budget_steps = (
-                self.eval_rollout_epoch
-                * self.n_eval_chunk_steps
-                * self.model_cfg.num_action_chunks
+            self._set_eval_budget(
+                self.n_eval_chunk_steps * self.model_cfg.num_action_chunks
             )
-            for stage_id in range(self.stage_num):
-                set_budget = get_env_attr(
-                    self.eval_env_list[stage_id], "set_eval_budget_steps"
-                )
-                if callable(set_budget):
-                    set_budget(eval_budget_steps)
 
         def _submit_eval(
             env_output: EnvOutput, stage_id: int, *, force_reset: bool = False
@@ -1788,20 +1814,32 @@ class EnvWorker(Worker):
     def _evaluate(
         self, input_channel: Channel, rollout_channel: Channel, cooperative=False
     ):
+        pending = None
+
+        def submit(batch: dict[str, Any], stage_id: int):
+            nonlocal pending
+            if self._eval_client is not None:
+                pending = self._eval_client.submit(
+                    compress_obs(batch, self.obs_compression_cfg)
+                )
+                return
+            self.send_to(
+                group_name=self.cfg.rollout.group_name,
+                channel=rollout_channel,
+                data=batch,
+                split_fn=self._obs_split_fn,
+                mode="eval",
+                tag="rollout_results",
+                route_key=stage_id if not self.env_decoupled_mode else None,
+                decoupled_mode=self.env_decoupled_mode,
+            )
+
         eval_metrics = defaultdict(list)
         early_stop_on_done = self.eval_assignment.cfg.get("early_stop_on_done", False)
         if self.eval_rollout_epoch > 0:
-            eval_budget_steps = (
-                self.eval_rollout_epoch
-                * self.n_eval_chunk_steps
-                * self.model_cfg.num_action_chunks
+            self._set_eval_budget(
+                self.n_eval_chunk_steps * self.model_cfg.num_action_chunks
             )
-            for stage_id in range(self.stage_num):
-                set_budget = get_env_attr(
-                    self.eval_env_list[stage_id], "set_eval_budget_steps"
-                )
-                if callable(set_budget):
-                    set_budget(eval_budget_steps)
         first_epoch = -1 if self.eval_assignment.cfg.get("warmup_policy", False) else 0
         for eval_rollout_epoch in range(first_epoch, self.eval_rollout_epoch):
             if cooperative and self.should_stop:
@@ -1829,30 +1867,25 @@ class EnvWorker(Worker):
                         env_infos=infos if isinstance(infos, dict) else None,
                     )
                     env_batch = env_output.to_dict()
-                    self.send_to(
-                        group_name=self.cfg.rollout.group_name,
-                        channel=rollout_channel,
-                        data=self._build_rollout_input_data(env_batch),
-                        split_fn=self._obs_split_fn,
-                        mode="eval",
-                        tag="rollout_results",
-                        route_key=stage_id if not self.env_decoupled_mode else None,
-                        decoupled_mode=self.env_decoupled_mode,
-                    )
+                    submit(self._build_rollout_input_data(env_batch), stage_id)
 
             eval_epoch_done = False
             for eval_step in range(1 if warming_up else self.n_eval_chunk_steps):
                 for stage_id in range(self.stage_num):
-                    action_work = self.recv_from(
-                        group_name=self.cfg.rollout.group_name,
-                        channel=input_channel,
-                        tag="eval_rollout_results",
-                        route_key=stage_id if not self.env_decoupled_mode else None,
-                        batch_size=self.eval_batch_size,
-                        merge_fn=self._merge_action_batches,
-                        infer_batch_size_fn=self._infer_action_batch_size,
-                        async_op=True,
-                        decoupled_mode=self.env_decoupled_mode,
+                    action_work = (
+                        pending
+                        if pending is not None
+                        else self.recv_from(
+                            group_name=self.cfg.rollout.group_name,
+                            channel=input_channel,
+                            tag="eval_rollout_results",
+                            route_key=stage_id if not self.env_decoupled_mode else None,
+                            batch_size=self.eval_batch_size,
+                            merge_fn=self._merge_action_batches,
+                            infer_batch_size_fn=self._infer_action_batch_size,
+                            async_op=True,
+                            decoupled_mode=self.env_decoupled_mode,
+                        )
                     )
                     while (
                         cooperative and not action_work.done() and not self.should_stop
@@ -1861,6 +1894,7 @@ class EnvWorker(Worker):
                     if cooperative and self.should_stop:
                         return {}
                     action_payload = action_work.wait()
+                    pending = None
                     if warming_up:
                         continue
                     raw_chunk_actions = self._consume_action_payload(
@@ -1884,18 +1918,12 @@ class EnvWorker(Worker):
                         and env_output.dones.any()
                         and eval_step < self.n_eval_chunk_steps - 1
                     ):
-                        env_batch = self._build_rollout_input_data(env_output.to_dict())
-                        env_batch["eval_epoch_done"] = True
-                        self.send_to(
-                            group_name=self.cfg.rollout.group_name,
-                            channel=rollout_channel,
-                            data=env_batch,
-                            split_fn=self._obs_split_fn,
-                            mode="eval",
-                            tag="rollout_results",
-                            route_key=stage_id if not self.env_decoupled_mode else None,
-                            decoupled_mode=self.env_decoupled_mode,
-                        )
+                        if self._eval_client is None:
+                            env_batch = self._build_rollout_input_data(
+                                env_output.to_dict()
+                            )
+                            env_batch["eval_epoch_done"] = True
+                            submit(env_batch, stage_id)
                         eval_epoch_done = True
                         break
 
@@ -1909,16 +1937,7 @@ class EnvWorker(Worker):
                         if eval_step == self.n_eval_chunk_steps - 1:
                             continue
                     env_batch = env_output.to_dict()
-                    self.send_to(
-                        group_name=self.cfg.rollout.group_name,
-                        channel=rollout_channel,
-                        data=self._build_rollout_input_data(env_batch),
-                        split_fn=self._obs_split_fn,
-                        mode="eval",
-                        tag="rollout_results",
-                        route_key=stage_id if not self.env_decoupled_mode else None,
-                        decoupled_mode=self.env_decoupled_mode,
-                    )
+                    submit(self._build_rollout_input_data(env_batch), stage_id)
 
                 if eval_epoch_done:
                     break

@@ -41,6 +41,7 @@ from rlinf.envs.utils import get_env_attr
 from rlinf.scheduler import Channel
 from rlinf.scheduler.collective import AsyncRouteWork
 from rlinf.workers.env.env_worker import EnvWorker
+from rlinf.workers.rollout.hf.eval_session import EvalWork
 
 
 @dataclass
@@ -153,8 +154,17 @@ class RTCEnvWorker(EnvWorker):
             return work
         return work.wait()
 
+    def _submit_rtc(
+        self, rollout_channel: Channel, input_channel: Channel, request: RTCRequest
+    ) -> AsyncRouteWork | _PendingReplan | EvalWork:
+        if self._eval_client is not None:
+            return self._eval_client.submit(request)
+        send = self.send_rtc_request(rollout_channel, request)
+        reply = self.recv_rtc_response(input_channel, async_op=True)
+        return _PendingReplan(send, reply) if send is not None else reply
+
     def _wait_for_response(
-        self, work: AsyncRouteWork | _PendingReplan, cooperative: bool
+        self, work: AsyncRouteWork | _PendingReplan | EvalWork, cooperative: bool
     ) -> RTCActionResponse | None:
         """Let closing an env interrupt an outstanding rollout receive."""
         while cooperative and not work.done():
@@ -273,6 +283,11 @@ class RTCEnvWorker(EnvWorker):
                 worker.
             cooperative: Stop the robot before waiting for pending replans.
         """
+        if self._eval_client is None and self.cfg.cluster.num_nodes > 1:
+            # Ray transfers each CPU message without a collective per tensor.
+            input_channel = Channel.connect(input_channel.name, None)
+            rollout_channel = Channel.connect(rollout_channel.name, None)
+
         rtc_cfg = self.cfg.runner.get("rtc", {})
         min_exec_horizon = int(rtc_cfg.get("min_exec_horizon", 2))
         initial_delay_steps = int(rtc_cfg.get("initial_delay_steps", 1))
@@ -286,6 +301,9 @@ class RTCEnvWorker(EnvWorker):
 
         first_epoch = -1 if self.eval_assignment.cfg.get("warmup_policy", False) else 0
         env = self.eval_env_list[stage_id]
+        max_eval_steps = self.cfg.env.eval.max_steps_per_rollout_epoch
+        if self.eval_rollout_epoch > 0:
+            self._set_eval_budget(max_eval_steps)
         for eval_rollout_epoch in range(first_epoch, self.eval_rollout_epoch):
             if cooperative and self.should_stop:
                 return {}
@@ -309,8 +327,9 @@ class RTCEnvWorker(EnvWorker):
             episode_done = False
             delay_buffer = deque([initial_delay_steps], maxlen=delay_buffer_size)
 
-            self.send_rtc_request(
+            bootstrap = self._submit_rtc(
                 rollout_channel,
+                input_channel,
                 RTCRequest(
                     obs=self._eval_policy_obs_spec.apply(env_batch["obs"]),
                     request_type="bootstrap",
@@ -318,12 +337,8 @@ class RTCEnvWorker(EnvWorker):
                     predicted_delay_steps=initial_delay_steps,
                     chunk_id=chunk_id,
                 ),
-                mode="eval",
             )
-            rtc_response = self._wait_for_response(
-                self.recv_rtc_response(input_channel, mode="eval", async_op=True),
-                cooperative,
-            )
+            rtc_response = self._wait_for_response(bootstrap, cooperative)
             if rtc_response is None:
                 return {}
             if eval_rollout_epoch < 0:
@@ -334,7 +349,6 @@ class RTCEnvWorker(EnvWorker):
             pending_rtc_response = None
             request_start_step = 0
 
-            max_eval_steps = self.cfg.env.eval.max_steps_per_rollout_epoch
             while episode_step < max_eval_steps:
                 if cooperative and self.should_stop:
                     return {}
@@ -368,8 +382,9 @@ class RTCEnvWorker(EnvWorker):
                 ):
                     predicted_delay_steps = int(max(delay_buffer))
                     # Request the next chunk without blocking control execution.
-                    pending_send = self.send_rtc_request(
+                    pending_rtc_response = self._submit_rtc(
                         rollout_channel,
+                        input_channel,
                         RTCRequest(
                             obs=self._copy_rtc_obs(
                                 self._eval_policy_obs_spec.apply(
@@ -380,13 +395,6 @@ class RTCEnvWorker(EnvWorker):
                             executed_horizon=current_chunk_index,
                             predicted_delay_steps=predicted_delay_steps,
                             chunk_id=chunk_id + 1,
-                        ),
-                        mode="eval",
-                    )
-                    pending_rtc_response = _PendingReplan(
-                        pending_send,
-                        self.recv_rtc_response(
-                            input_channel, mode="eval", async_op=True
                         ),
                     )
                     request_start_step = episode_step
@@ -443,17 +451,10 @@ class RTCEnvWorker(EnvWorker):
             if stop_eval_on_success and episode_success:
                 break
 
-        self.send_rtc_request(
-            rollout_channel,
-            RTCRequest(
-                obs={},
-                request_type="stop",
-                executed_horizon=0,
-                predicted_delay_steps=0,
-                chunk_id=0,
-            ),
-            mode="eval",
-        )
+        if self._eval_client is None:
+            self.send_rtc_request(
+                rollout_channel, RTCRequest(obs={}, request_type="stop")
+            )
 
         for stage_id in range(self.stage_num):
             if self.eval_enable_offload and hasattr(

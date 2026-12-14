@@ -3644,6 +3644,68 @@ def test_payload_writer_tensor_bytes_backpressure_and_flush_fail_fast():
     asyncio.run(run_fail_fast())
 
 
+def test_eval_session_routes_late_joiners_and_rejects_stale_messages(monkeypatch):
+    from rlinf.envs.layout import EnvLayout
+    from rlinf.workers.rollout.hf.eval_session import EvalClient
+    from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+    from rlinf.workers.rollout.session_server.proxy import EmbodiedInferResponse
+
+    requests = _MemoryChannel(name="requests")
+    replies = _MemoryChannel(name="replies")
+    channels = {ch.name: ch for ch in (requests, replies)}
+    monkeypatch.setattr(
+        Channel, "connect", classmethod(lambda cls, name, worker: channels[name])
+    )
+    server = object.__new__(MultiStepRolloutWorker)
+    server._rank = 0
+    server._eval_sessions = {}
+    server._evaluate_task = None
+    server.enable_offload = False
+    server.env_decoupled_mode = True
+    server.prefix_runtime = server.rlt_feature_model = None
+    server.enable_rlt = False
+    server.eval_layout = EnvLayout(
+        OmegaConf.create({"env_type": "real", "total_num_envs": 1}), 1, "env.eval"
+    )
+    server.predict = lambda env_obs, **kwargs: (env_obs["states"], {})
+
+    async def run():
+        await server.ensure_evaluate_service(requests, replies, sessions=True)
+
+        async def join(rank, key):
+            await server.open_eval_session(rank, key)
+            return EvalClient(rank, key, 0, requests, replies)
+
+        async def check(client, value):
+            states = torch.tensor([[value]])
+            work = client.submit({"obs": {"states": states}})
+            actions = await asyncio.wrap_future(work.future)
+            torch.testing.assert_close(actions, states)
+
+        try:
+            a = await join(0, "A")
+            b = await join(1, "B")
+            await asyncio.gather(check(a, 1), check(b, 2))
+            old = next(req for _, req in requests.items if req.resp_key == "B")
+            await server.close_eval_session(1, "B")
+            await check(a, 3)
+            new = await join(1, "B2")
+            c = await join(2, "C")
+            await requests.put(old, key=0).async_wait()
+            await replies.put(
+                EmbodiedInferResponse(req_id=old.req_id, error="stale"), key="B2"
+            ).async_wait()
+            await asyncio.gather(check(a, 4), check(new, 5), check(c, 6))
+            assert sum(key == "B" for key, _ in replies.items) == 1
+            for client in (a, b, new, c):
+                await client.aclose()
+        finally:
+            await server.stop_evaluate_service()
+        assert not server._eval_sessions
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
 def test_channel_session_proxy_concurrent_rpc_and_error_propagation(monkeypatch):
     from rlinf.workers.rollout.session_server import proxy as proxy_mod
 

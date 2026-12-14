@@ -40,6 +40,10 @@ cluster:
 runner:
   task_type: embodied_eval
   only_eval: true
+  # Independent robot sessions on a shared HF rollout. List global Ray node
+  # ranks here to admit new or returning robots while evaluation is running.
+  enable_decoupled_mode: false
+  eval_node_ranks: []
   logger:
     log_path: ../results
     experiment_name: g1-dataset-joint

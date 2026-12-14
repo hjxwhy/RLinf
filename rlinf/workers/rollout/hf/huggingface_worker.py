@@ -59,6 +59,11 @@ from rlinf.scheduler import (
 from rlinf.utils.obs_compression import decompress_obs, infer_obs_batch_size
 from rlinf.utils.pinned_offload import pinned_offload_context
 from rlinf.utils.placement import HybridComponentPlacement
+from rlinf.workers.rollout.hf.eval_session import EvalSession
+from rlinf.workers.rollout.session_server.proxy import (
+    EmbodiedInferRequest,
+    EmbodiedInferResponse,
+)
 
 
 class MultiStepRolloutWorker(Worker):
@@ -79,6 +84,7 @@ class MultiStepRolloutWorker(Worker):
         self.cfg = cfg
         self.should_stop = False
         self._evaluate_task = None
+        self._eval_sessions: dict[int, EvalSession] = {}
 
         self.only_eval = cfg.runner.get("only_eval", False)
         self.algorithm_cfg = cfg.get("algorithm", {})
@@ -1660,6 +1666,54 @@ class MultiStepRolloutWorker(Worker):
         if self.enable_offload:
             self.offload_model()
 
+    async def open_eval_session(self, rank: int, key: str) -> None:
+        """Bind a fresh env incarnation before its first observation arrives."""
+        self._eval_sessions[rank] = EvalSession(key)
+
+    async def close_eval_session(self, rank: int, key: str) -> None:
+        """Release only the history owned by this incarnation."""
+        session = self._eval_sessions.get(rank)
+        if session is not None and session.key == key:
+            del self._eval_sessions[rank]
+
+    def _predict_eval_request(
+        self, request: EmbodiedInferRequest, session: EvalSession
+    ) -> EmbodiedInferResponse:
+        # Homogeneous robot ranks may join after the initial layout is built.
+        fields = self._env_policy_fields(self.eval_layout, [0])
+        actions = self._predict_eval_shards(
+            [request.obs], fields, peer_ranks=[request.caller_rank]
+        )
+        return EmbodiedInferResponse(req_id=request.req_id, actions=actions)
+
+    async def _serve_eval_sessions(
+        self, input_channel: Channel, output_channel: Channel
+    ) -> None:
+        requests = Channel.connect(input_channel.name, None)
+        replies = Channel.connect(output_channel.name, None)
+        if self.enable_offload:
+            self.reload_model()
+        try:
+            while True:
+                request = await requests.get(key=self._rank, async_op=True).async_wait()
+                session = self._eval_sessions.get(request.caller_rank)
+                if session is None or session.key != request.resp_key:
+                    continue
+                try:
+                    response = self._predict_eval_request(request, session)
+                except Exception as exc:
+                    self.log_error(
+                        f"Evaluation failed for env {request.caller_rank}: {exc!r}"
+                    )
+                    response = EmbodiedInferResponse(
+                        req_id=request.req_id, error=str(exc)
+                    )
+                await replies.put(response, key=session.key, async_op=True).async_wait()
+        finally:
+            self._eval_sessions.clear()
+            if self.enable_offload:
+                self.offload_model()
+
     async def _run_evaluate_service(
         self,
         input_channel: Channel,
@@ -1672,6 +1726,8 @@ class MultiStepRolloutWorker(Worker):
         self,
         input_channel: Channel,
         output_channel: Channel,
+        *,
+        sessions: bool = False,
     ) -> None:
         """Start one persistent decoupled evaluation consumer if needed.
 
@@ -1699,9 +1755,8 @@ class MultiStepRolloutWorker(Worker):
                     "The decoupled evaluation service returned unexpectedly."
                 )
 
-        self._evaluate_task = asyncio.create_task(
-            self._run_evaluate_service(input_channel, output_channel)
-        )
+        serve = self._serve_eval_sessions if sessions else self._run_evaluate_service
+        self._evaluate_task = asyncio.create_task(serve(input_channel, output_channel))
         # Give the service a chance to enter its first channel receive and
         # surface immediate initialization failures to the runner.
         await asyncio.sleep(0)

@@ -33,7 +33,12 @@ from rlinf.data.schema.embodied_types import (
 )
 from rlinf.envs import SupportedEnvType
 from rlinf.scheduler import Channel, ComponentPlacement, Worker
+from rlinf.workers.rollout.hf.eval_session import EvalSession
 from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+from rlinf.workers.rollout.session_server.proxy import (
+    EmbodiedInferRequest,
+    EmbodiedInferResponse,
+)
 
 
 class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
@@ -46,8 +51,6 @@ class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
 
     def __init__(self, cfg: DictConfig, placement: ComponentPlacement | None = None):
         super().__init__(cfg, placement)
-        self._rtc_eval_model_actions: torch.Tensor | None = None
-        self._rtc_eval_anchor: torch.Tensor | None = None
         rtc_cfg = self.cfg.runner.get("rtc", {})
         self.inject_delay_ms = float(rtc_cfg.get("inject_delay_ms", 0.0))
         self.fixed_delay_steps = int(rtc_cfg.get("fixed_delay_steps", 0))
@@ -55,11 +58,14 @@ class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
 
     async def evaluate(self, input_channel: Channel, output_channel: Channel):
         """Serve RTC requests until the env worker sends an explicit stop."""
+        if self.cfg.cluster.num_nodes > 1:
+            input_channel = Channel.connect(input_channel.name, None)
+            output_channel = Channel.connect(output_channel.name, None)
+
         if self.enable_offload:
             self.reload_model()
 
-        self._rtc_eval_model_actions = None
-        self._rtc_eval_anchor = None
+        session = EvalSession("fixed")
 
         pbar = tqdm(desc="Evaluating RTC Rollout", disable=(self._rank != 0))
         try:
@@ -68,7 +74,7 @@ class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
                 if rtc_request.request_type == "stop":
                     break
 
-                rtc_response = self._predict_rtc(rtc_request)
+                rtc_response = self._predict_rtc(rtc_request, session)
                 self.send_rtc_response(output_channel, rtc_response)
                 pbar.update(1)
         finally:
@@ -77,22 +83,37 @@ class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
         if self.enable_offload:
             self.offload_model()
 
+    def _predict_eval_request(
+        self, request: EmbodiedInferRequest, session: EvalSession
+    ) -> EmbodiedInferResponse:
+        rtc = request.rtc_request
+        if rtc is None or rtc.request_type not in ("bootstrap", "replan"):
+            raise ValueError("Expected an RTC bootstrap or replan.")
+        if rtc.request_type == "replan" and (
+            session.chunk_id is None or rtc.chunk_id != session.chunk_id + 1
+        ):
+            raise ValueError(
+                f"Received RTC chunk {rtc.chunk_id} after {session.chunk_id}."
+            )
+        return EmbodiedInferResponse(
+            req_id=request.req_id, rtc_response=self._predict_rtc(rtc, session)
+        )
+
     @Worker.timer("predict_rtc")
-    def _predict_rtc(self, rtc_request: RTCRequest) -> RTCActionResponse:
+    def _predict_rtc(
+        self, rtc_request: RTCRequest, session: EvalSession
+    ) -> RTCActionResponse:
         """Run policy inference for a bootstrap or replanning RTC request."""
         if self.eval_chunk_pause_seconds > 0 or self.inject_delay_ms > 0:
             start_time = time.time()
         rtc_context = None
         guidance_applied = False
-        if (
-            rtc_request.request_type == "replan"
-            and self._rtc_eval_model_actions is not None
-        ):
+        if rtc_request.request_type == "replan" and session.model_actions is not None:
             rtc_context = RTCGuidanceContext(
-                prev_model_actions=self._rtc_eval_model_actions,
+                prev_model_actions=session.model_actions,
                 executed_horizon=rtc_request.executed_horizon,
                 delay_steps=rtc_request.predicted_delay_steps,
-                prev_anchor=self._rtc_eval_anchor,
+                prev_anchor=session.anchor,
             )
             guidance_applied = True
 
@@ -131,16 +152,17 @@ class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
         model_actions = result.get("model_actions")
         if isinstance(model_actions, np.ndarray):
             model_actions = torch.from_numpy(model_actions)
-        self._rtc_eval_model_actions = (
+        session.model_actions = (
             model_actions.detach().cpu().contiguous()
             if model_actions is not None
             else None
         )
-        self._rtc_eval_anchor = result.get("rtc_anchor")
+        session.anchor = result.get("rtc_anchor")
+        session.chunk_id = rtc_request.chunk_id
 
         return RTCActionResponse(
             actions=actions.detach().cpu().contiguous(),
-            model_actions=self._rtc_eval_model_actions,
+            model_actions=session.model_actions,
             chunk_id=rtc_request.chunk_id,
             guidance_applied=result.get("guidance_applied", guidance_applied),
         )

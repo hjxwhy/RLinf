@@ -1856,6 +1856,23 @@ def validate_embodied_sglang_weight_sync_cfg(cfg: DictConfig) -> None:
         raise ValueError("SGLang patch sync requires resident serving weights")
 
 
+def use_eval_sessions(cfg: DictConfig) -> bool:
+    """Use independent HF sessions for real-world decoupled episode evaluation."""
+    if not cfg.runner.get("enable_decoupled_mode", False) or not cfg.runner.get(
+        "only_eval", False
+    ):
+        return False
+    env = cfg.env.eval
+    return (
+        env.get("env_type") == SupportedEnvType.REAL.value
+        and cfg.rollout.get("rollout_backend", "huggingface") == "huggingface"
+        and (
+            env.get("early_stop_on_done", False)
+            or cfg.runner.get("rtc", {}).get("enabled", False)
+        )
+    )
+
+
 def validate_embodied_cfg(cfg):
     with open_dict(cfg.rollout):
         cfg.rollout.rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
@@ -2536,6 +2553,24 @@ def validate_embodied_cfg(cfg):
         eval_envs_per_stage = validate_eval_env_cfg(
             cfg, env_world_size, stage_num, model_cfg.num_action_chunks
         )
+        if cfg.runner.get("eval_node_ranks"):
+            if not use_eval_sessions(cfg):
+                raise ValueError(
+                    "runner.eval_node_ranks requires decoupled real-world evaluation."
+                )
+            if not OmegaConf.select(cfg, "cluster.component_placement.env.node_group"):
+                raise ValueError(
+                    "runner.eval_node_ranks requires a named env node group."
+                )
+        if use_eval_sessions(cfg):
+            if eval_envs_per_stage != 1 or EnvLayout.is_heterogeneous(cfg.env.eval):
+                raise ValueError(
+                    "Decoupled robot evaluation requires one homogeneous environment per worker."
+                )
+        elif cfg.runner.get("enable_decoupled_mode", False) and cfg.runner.get(
+            "rtc", {}
+        ).get("enabled", False):
+            raise ValueError("Decoupled RTC requires real-world HF evaluation.")
         for env_path, eval_env_cfg in EnvLayout.env_cfgs(
             cfg.env.eval, "env.eval"
         ).items():
@@ -2552,6 +2587,8 @@ def validate_embodied_cfg(cfg):
                 f"{env_path}.early_stop_on_done requires one eval env per worker "
                 f"(got {eval_envs_per_stage})."
             )
+            if use_eval_sessions(cfg):
+                continue
             assert component_placement.get_world_size("rollout") == env_world_size, (
                 f"{env_path}.early_stop_on_done requires equal env and rollout "
                 "worker counts."

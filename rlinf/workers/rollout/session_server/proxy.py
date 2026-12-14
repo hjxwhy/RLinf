@@ -37,7 +37,12 @@ from rlinf.scheduler.channel import Channel
 from rlinf.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from rlinf.data.schema.embodied_types import PolicyInput
+    from rlinf.data.schema.embodied_types import (
+        ActionPayload,
+        PolicyInput,
+        RTCActionResponse,
+        RTCRequest,
+    )
 
 logger = get_logger()
 
@@ -103,6 +108,7 @@ class EmbodiedInferRequest:
     reset: bool | list[bool] = False
     routing_key: Optional[int] = None
     caller_rank: Optional[int] = None
+    rtc_request: RTCRequest | None = None
 
 
 @dataclass(kw_only=True)
@@ -110,8 +116,9 @@ class EmbodiedInferResponse:
     """Channel RPC response carrying action tensors or a remote error message."""
 
     req_id: str
-    actions: Optional[torch.Tensor] = None
+    actions: torch.Tensor | ActionPayload | None = None
     error: Optional[str] = None
+    rtc_response: RTCActionResponse | None = None
 
 
 class SessionProxy:
