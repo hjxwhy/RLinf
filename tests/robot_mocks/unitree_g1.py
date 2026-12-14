@@ -32,6 +32,9 @@ class G1Bench:
         self.stopped = threading.Event()
         self.failure = None
         self.fallback_count_waist = 0
+        self.previous_fsm = 802
+        self.fsm_history = [self.previous_fsm]
+        self.loco = SimpleNamespace(_Call=self.read_mode)
         self._publisher = self._subscriber = SimpleNamespace(
             Close=lambda: self.closed.append("dds")
         )
@@ -66,6 +69,16 @@ class G1Bench:
     def wait_ready(self):
         if self.failure == "startup":
             raise TimeoutError("missing lowstate")
+
+    def read_mode(self, api, payload):
+        assert api == 7002
+        return 0, '{"data":0}'
+
+    def fsm_id(self):
+        return self.fsm_history[-1]
+
+    def switch_fsm(self, target):
+        self.fsm_history.append(target)
 
     def feedback(self):
         if self.failure == "dex1":

@@ -34,6 +34,7 @@ from rlinf.utils.logging import get_logger
 from .action_codec import decode_action, hold_action
 
 Observation = dict[str, dict[str, np.ndarray]]
+CONTROL_HZ = 30
 
 
 @dataclass
@@ -43,7 +44,7 @@ class G1JointEnvConfig:
     task_description: str = "Pick up the object"
     action_dim: int = 40
     enable_pivot: bool = True
-    control_hz: float = 30.0
+    control_hz: float = CONTROL_HZ
     command_timeout: float = 0.5
     camera_max_age: float = 0.25
     is_dummy: bool = False
@@ -51,7 +52,52 @@ class G1JointEnvConfig:
     operator_confirm_file: str | None = None
 
 
-class G1JointEnv(gym.Env):
+class G1PolicyEnv(gym.Env):
+    """Shared observation and action layout for G1 joint policies."""
+
+    def __init__(self, action_dim: int, control_hz: float) -> None:
+        """Declare the state and the three RGB views in policy order."""
+        self._stopped = threading.Event()
+        self._period = 1 / control_hz
+        self._next_tick = 0.0
+        self.action_space = gym.spaces.Box(-np.inf, np.inf, (action_dim,), np.float32)
+        self.observation_space = gym.spaces.Dict(
+            {
+                "state": gym.spaces.Dict(
+                    {"proprio": gym.spaces.Box(-np.inf, np.inf, (35,), np.float32)}
+                ),
+                "frames": gym.spaces.Dict(
+                    {
+                        key: gym.spaces.Box(0, 255, IMAGE_SHAPE, np.uint8)
+                        for key in CAMERAS
+                    }
+                ),
+            }
+        )
+
+    def _wait_for_tick(self) -> bool:
+        """Pace publication after IK and discard missed ticks after a stall."""
+        ready = time.monotonic()
+        self._next_tick = max(self._next_tick, ready)
+        return not self._stopped.wait(self._next_tick - ready)
+
+    def _finish_tick(self) -> float:
+        """Keep the absolute cadence but recover at most 1 ms of jitter per tick."""
+        published_at = time.monotonic()
+        # Final feedback checks and the write can also stall after the wait.
+        self._next_tick = max(self._next_tick, published_at - 0.001) + self._period
+        return published_at
+
+    def get_warmup_observation(self) -> Observation:
+        """Build a synthetic sample without starting the command watchdog."""
+        state = np.zeros(35, np.float32)
+        state[:9] = [0.3, 0.15, 0.1, 1, 0, 0, 0, 1, 0]
+        state[9:18] = [0.3, -0.15, 0.1, 1, 0, 0, 0, 1, 0]
+        frames = {key: np.zeros(IMAGE_SHAPE, np.uint8) for key in CAMERAS}
+        return {"state": {"proprio": state}, "frames": frames}
+
+
+class G1JointEnv(G1PolicyEnv):
     """Execute one absolute motion target at a time under manual FSM control."""
 
     def __init__(
@@ -67,7 +113,10 @@ class G1JointEnv(gym.Env):
             raise ValueError(
                 f"Expected a 14, 21 or 40-D G1 action, got {cfg.action_dim}."
             )
-        if not 0 < cfg.control_hz <= 30 or cfg.command_timeout <= 1 / cfg.control_hz:
+        if (
+            not 0 < cfg.control_hz <= CONTROL_HZ
+            or cfg.command_timeout <= 1 / cfg.control_hz
+        ):
             raise ValueError(
                 f"Expected 0 < control_hz <= 30 with timeout longer than one tick, got {cfg.control_hz} Hz and {cfg.command_timeout} s."
             )
@@ -76,23 +125,7 @@ class G1JointEnv(gym.Env):
                 "Writable G1 control requires real hardware and operator_confirm_file."
             )
         self.task_description = cfg.task_description
-        self.action_space = gym.spaces.Box(
-            -np.inf, np.inf, (cfg.action_dim,), np.float32
-        )
-        self.observation_space = gym.spaces.Dict(
-            {
-                "state": gym.spaces.Dict(
-                    {"proprio": gym.spaces.Box(-np.inf, np.inf, (35,), np.float32)}
-                ),
-                "frames": gym.spaces.Dict(
-                    {
-                        key: gym.spaces.Box(0, 255, IMAGE_SHAPE, np.uint8)
-                        for key in CAMERAS
-                    }
-                ),
-            }
-        )
-        self._stopped = threading.Event()
+        super().__init__(cfg.action_dim, cfg.control_hz)
         self._last_obs: Observation | None = None
         self._fault: str | None = None
         self._robot: G1Robot | None = None
@@ -106,14 +139,6 @@ class G1JointEnv(gym.Env):
             )
             self._body = self._robot.child("body", G1Connection)
             self._robot.connect()
-
-    def get_warmup_observation(self) -> Observation:
-        """Build a synthetic sample without starting the command watchdog."""
-        state = np.zeros(35, np.float32)
-        state[:9] = [0.3, 0.15, 0.1, 1, 0, 0, 0, 1, 0]
-        state[9:18] = [0.3, -0.15, 0.1, 1, 0, 0, 0, 1, 0]
-        frames = {key: np.zeros(IMAGE_SHAPE, np.uint8) for key in CAMERAS}
-        return {"state": {"proprio": state}, "frames": frames}
 
     def _get_observation(self) -> Observation:
         if self.config.is_dummy:
@@ -180,16 +205,22 @@ class G1JointEnv(gym.Env):
         """Latch faults through the rest of the chunk and return the last good frame."""
         if self._last_obs is None:
             raise gym.error.ResetNeeded("Reset G1 before stepping.")
-        self._stopped.wait(max(0.0, self._next_tick - time.monotonic()))
+        # At lower rates, take feedback at most one 30 Hz tick before publication.
+        lead = self._next_tick - time.monotonic() - 1 / CONTROL_HZ
+        if lead > 0:
+            self._stopped.wait(lead)
         if not self._stopped.is_set():
-            self._next_tick = time.monotonic() + 1 / self.config.control_hz
             try:
                 targets = decode_action(
                     action, self.config.action_dim, self.config.enable_pivot
                 )
                 if self._robot is not None:
-                    self._body.send_action(targets)
-                self._last_obs = self._get_observation()
+                    self._body.send_action(targets, wait_for_tick=self._wait_for_tick)
+                else:
+                    self._wait_for_tick()
+                if not self._stopped.is_set():
+                    self._finish_tick()
+                    self._last_obs = self._get_observation()
             except Exception as exc:
                 self._fault = str(exc)
                 self.request_stop()

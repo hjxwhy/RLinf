@@ -358,5 +358,9 @@ def get_model(
         raise ValueError(
             f"Expected QwenMMDiT checkpoint, got {config.framework.name!r}."
         )
+    if cfg.get("base_vlm"):
+        config = OmegaConf.merge(
+            config, {"framework": {"qwenvl": {"base_vlm": cfg.base_vlm}}}
+        )
     model = QwenMMDiT(config, cfg)
     return QwenMMDiTPolicy(model.to(dtype=torch_dtype), cfg, stats).eval()

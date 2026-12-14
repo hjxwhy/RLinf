@@ -467,6 +467,13 @@ class RealWorldEnv(gym.Env):
             chunk_rewards.append(step_reward)
             raw_chunk_terminations.append(terminations)
             raw_chunk_truncations.append(truncations)
+            # A partial final evaluation chunk must not count unexecuted frames.
+            if (
+                self.cfg.get("early_stop_on_done", False)
+                and self.cfg.get("stop_on_done", False)
+                and (terminations | truncations).all()
+            ):
+                break
 
         chunk_rewards = torch.stack(chunk_rewards, dim=1)  # [num_envs, chunk_steps]
         raw_chunk_terminations = torch.stack(
