@@ -1,0 +1,89 @@
+# Start Ray with RLINF_NODE_RANK=0 on the GPU head and RLINF_NODE_RANK=1
+# on the replay node. Run this on the head, with CKPT on the GPU host and
+# DATASET on the replay host (g1_deploy, ffmpeg and ffprobe required).
+# bash evaluations/run_eval.sh realworld_g1_dataset_joint_eval \
+#   rollout.model.model_path="$CKPT" env.eval.override_cfg.dataset_dir="$DATASET"
+# Open http://127.0.0.1:8765 on the replay host. Click Start, then Exit
+# after inspecting the trace. For unattended playback, set headless=true.
+# Set env.eval.override_cfg.mujoco=true only with hx_sim2real running
+# on loopback in domain 0. For a local GPU, append these overrides:
+#   cluster.num_nodes=1 'cluster.node_groups=[{label: gpu_server,node_ranks: 0}]' \
+#   cluster.component_placement.env.node_group=gpu_server
+defaults:
+  - model/starvla_qwen_mmdit@rollout.model
+  - _self_
+  - override hydra/job_logging: stdout
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+cluster:
+  num_nodes: 2
+  component_placement:
+    env:
+      node_group: replay
+      placement: 0
+    rollout:
+      node_group: gpu_server
+      placement: 0
+  node_groups:
+    - label: gpu_server
+      node_ranks: 0
+    - label: replay
+      node_ranks: 1
+      ignore_hardware: true
+
+runner:
+  task_type: embodied_eval
+  only_eval: true
+  logger:
+    log_path: ../results
+    experiment_name: g1-dataset-joint
+
+env:
+  group_name: EnvGroup
+  eval:
+    env_type: real
+    setup_ros: false
+    total_num_envs: 1
+    auto_reset: false
+    early_stop_on_done: true
+    stop_on_done: true
+    ignore_terminations: false
+    reward_mode: raw
+    wrap_obs_mode: simple
+    seed: 0
+    group_size: 1
+    use_fixed_reset_state_ids: false
+    # Upper bound in control ticks. Dataset EOF ends the rollout earlier.
+    max_steps_per_rollout_epoch: 108000
+    max_episode_steps: null
+    rollout_epoch: 1
+    teleop: none
+    main_image_key: cam_left_high
+    video_cfg:
+      save_video: false
+    init_params:
+      id: G1DatasetJointEnv-v1
+      num_envs: null
+    override_cfg:
+      dataset_dir: ???
+      episode: 0
+      task_description: null
+      manual_episode_control_only: true
+      dashboard_port: 8765
+      headless: false
+      mujoco: false
+      output_dir: ${runner.logger.log_path}/g1_dataset
+
+rollout:
+  group_name: RolloutGroup
+  pipeline_stage_num: 1
+  model:
+    unnorm_key: 410_g1_without_ir_rec
+    # Override the training host's Qwen path when it isn't mounted on rollout.
+    base_vlm: null

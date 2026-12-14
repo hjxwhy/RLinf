@@ -16,9 +16,11 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -31,6 +33,8 @@ from ..views import MethodCamera
 from .base import Arm
 
 if TYPE_CHECKING:
+    from g1_deploy.joint.robot import JointRobot
+
     from ...robots.unitree_g1 import G1RobotConfig
 
 CAMERAS = {
@@ -62,6 +66,101 @@ def _arms(state: Observation, suffix: str = "") -> np.ndarray:
             for side in ("left", "right")
         ]
     )
+
+
+def _wait_for_stand(robot: JointRobot, stopped: threading.Event) -> None:
+    # hx_sim2real reports the new FSM ID before its standing motion finishes.
+    deadline = time.monotonic() + 10
+    while not stopped.is_set():
+        code, payload = robot.loco._Call(7002, "")
+        if code:
+            raise RuntimeError(f"G1 GetFsmMode failed with code {code}.")
+        if json.loads(payload)["data"] == 0:
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Expected G1 stand mode within 10 s, got {payload}.")
+        stopped.wait(0.05)
+
+
+def _restore_simulation(robot: JointRobot) -> None:
+    # Never override an operator transition or a controller trip to passive.
+    if robot.fsm_id() != 506:
+        return
+    if robot.previous_fsm not in (801, 802):
+        robot.close()
+        return
+    robot.prepare_fsm_restore()
+    try:
+        robot.switch_fsm(801)
+    except TimeoutError:
+        # hx_sim2real lowers the arms for two seconds, the entire SDK timeout.
+        # Wait for that same transition without restarting the motion.
+        deadline = time.monotonic() + 4
+        while (mode := robot.fsm_id()) == 506 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if mode != 801:
+            raise
+    if robot.previous_fsm == 802:
+        _wait_for_stand(robot, threading.Event())
+        robot.switch_fsm(802)
+
+
+@contextmanager
+def open_g1_simulation(stopped: threading.Event) -> Iterator[JointRobot]:
+    """Enter hx_sim2real joint control on loopback, without cameras or Dex1."""
+    from g1_deploy.joint.ik import WBC_IK
+    from g1_deploy.joint.robot import JointRobot
+
+    with ExitStack() as stack:
+        stack.enter_context(FileLock("/tmp/rlinf-g1-0.lock", timeout=0))
+        robot = JointRobot(net="lo", domain_id=0, manage_fsm=True, live_grippers=False)
+        stack.callback(robot._subscriber.Close)
+        stack.callback(robot._publisher.Close)
+        robot.wait_ready()
+        current = robot.fsm_id()
+        # Both fixed stand and walk/run must pass through locomotion (801).
+        path = (802, 801, 506) if current == 802 else (0, 1, 4, 801, 506)
+        if current not in path[:-1]:
+            raise RuntimeError(
+                f"Expected G1 simulation in {path[:-1]}, got FSM {current}."
+            )
+        stack.callback(_restore_simulation, robot)
+        for target in path[path.index(current) + 1 :]:
+            if target in (801, 506):
+                _wait_for_stand(robot, stopped)
+            if stopped.is_set():
+                raise KeyboardInterrupt("Stopped during G1 simulation startup.")
+            robot.switch_fsm(target)
+        WBC_IK.reset(_arms(robot.arm_state_observation()))
+        yield robot
+
+
+def solve_g1_action(action: Action, state: Observation) -> Observation:
+    """Solve a joint command using fresh measured arm and lower-body feedback."""
+    from g1_deploy.joint.ik import WBC_IK
+    from g1_deploy.joint.kinematics import xyzrpy_action_to_all_actions
+
+    count = WBC_IK.fallback_count_waist
+    solved = xyzrpy_action_to_all_actions(
+        action,
+        current_lr_arm_q=_arms(state),
+        current_lr_arm_dq=_arms(state, "_dq"),
+        current_lower_body=_vector(
+            state["observation.state.live_lower_body"], 15, "lower_body"
+        ),
+    )
+    if WBC_IK.fallback_count_waist != count:
+        raise RuntimeError("G1 IK returned a fallback instead of a solution.")
+    for key, width in (
+        ("left_arm", 7),
+        ("right_arm", 7),
+        ("tau", 14),
+        ("pivot", 7),
+        ("left_gripper", 1),
+        ("right_gripper", 1),
+    ):
+        _vector(solved[f"action.{key}"], width, key)
+    return solved
 
 
 class G1Connection(Arm):
@@ -264,35 +363,19 @@ class G1Connection(Arm):
             obs[key] = np.ascontiguousarray(image[..., ::-1])
         return obs
 
-    def send_action(self, action: Action) -> Observation:
-        """Solve against this tick's feedback and reject stale or failed solves."""
-        from g1_deploy.joint.kinematics import xyzrpy_action_to_all_actions
-
+    def send_action(
+        self, action: Action, *, wait_for_tick: Callable[[], bool] | None = None
+    ) -> Observation:
+        """Solve before the publication deadline. A cancelled tick sends nothing."""
         self._check_running()
         try:
             self._robot.grippers.observation()
             state = self._robot.arm_state_observation()
             measured_at = time.monotonic()
-            count = self._ik.fallback_count_waist
-            solved = xyzrpy_action_to_all_actions(
-                action,
-                current_lr_arm_q=_arms(state),
-                current_lr_arm_dq=_arms(state, "_dq"),
-                current_lower_body=_vector(
-                    state["observation.state.live_lower_body"], 15, "lower_body"
-                ),
-            )
-            if self._ik.fallback_count_waist != count:
-                raise RuntimeError("G1 IK returned a fallback instead of a solution.")
-            for key, width in (
-                ("left_arm", 7),
-                ("right_arm", 7),
-                ("tau", 14),
-                ("pivot", 7),
-                ("left_gripper", 1),
-                ("right_gripper", 1),
-            ):
-                _vector(solved[f"action.{key}"], width, key)
+            solved = solve_g1_action(action, state)
+            # Wait outside the watchdog lock and revalidate feedback before writing.
+            if wait_for_tick is not None and not wait_for_tick():
+                return {}
             self._camera.read(timeout=self.camera_max_age)
             if time.monotonic() - measured_at > 0.25:
                 raise TimeoutError(

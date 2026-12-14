@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RLinf · 评测控制台</title>
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="brand-mark">RL</span>
+    <div><h1 id="title">评测控制台</h1><p id="mode">RLinf</p></div>
+  </div>
+  <div class="connection" role="status"><span id="dot" class="dot"></span><span id="phase">连接中</span><span id="fsm" hidden></span></div>
+</header>
+<main>
+  <aside class="sidebar">
+    <section class="panel">
+      <div class="eyebrow">执行控制</div>
+      <h2 id="runTitle">等待连接</h2>
+      <p id="message" class="muted"></p>
+      <button class="primary" data-command="start" disabled>开始执行</button>
+      <div class="button-row">
+        <button data-command="pause" disabled>暂停</button>
+        <button data-command="stop" class="danger" disabled>停止本次执行</button>
+      </div>
+      <div class="metrics">
+        <div><span>执行帧数</span><strong id="steps">0</strong></div>
+        <div><span>推理次数</span><strong id="inferences">0</strong></div>
+      </div>
+      <progress id="progress" value="0" max="1"></progress>
+      <p class="small" id="progressLabel"></p>
+      <dl>
+        <dt>数据源</dt><dd id="source">—</dd>
+        <dt>模型服务</dt><dd id="server">—</dd>
+        <dt>目标频率</dt><dd id="hz">—</dd>
+      </dl>
+      <button class="exit" data-command="exit" disabled>退出客户端</button>
+    </section>
+    <section class="panel" id="exports" hidden>
+      <div class="eyebrow">记录与诊断</div>
+      <div class="downloads">
+        <a download href="/api/export/actions.npy">下载动作 NPY ↗</a>
+        <a download href="/api/export/trace.npz">下载状态与动作 NPZ ↗</a>
+      </div>
+      <p id="recordPath" class="path small"></p>
+    </section>
+  </aside>
+  <div class="workspace">
+    <section class="panel" id="preview" hidden>
+      <div class="section-heading">
+        <div><div class="eyebrow">OBSERVATIONS</div><h2>图像预览</h2></div>
+        <span id="imageNote" class="tag"></span>
+      </div>
+      <div class="cameras" id="cameras"></div>
+    </section>
+    <section class="panel charts-panel">
+      <div class="section-heading">
+        <div><div class="eyebrow">TRACKING</div><h2>状态与动作曲线</h2></div>
+        <button id="saveChart" class="compact">保存当前图</button>
+      </div>
+      <div class="chart-toolbar">
+        <label>信号组<select id="group"></select></label>
+        <label>显示范围<select id="window">
+          <option value="10">最近 10 秒</option><option value="30">最近 30 秒</option><option value="60" selected>最近 60 秒</option>
+        </select></label>
+      </div>
+      <div class="legend">
+        <label class="command"><input type="checkbox" value="command" checked>下发动作</label>
+        <label class="live"><input type="checkbox" value="live" checked>机器人实测</label>
+        <label class="input"><input type="checkbox" value="input" checked>模型输入状态</label>
+        <label class="freeze"><input id="freeze" type="checkbox">冻结图表</label>
+      </div>
+      <canvas id="chart" aria-label="状态和动作曲线"></canvas>
+      <p id="emptyChart" class="empty">执行后显示曲线，预览不会消耗数据帧。</p>
+    </section>
+    <section class="panel">
+      <div class="eyebrow">EVENTS</div><h2>运行日志</h2>
+      <div id="events" class="events"></div>
+    </section>
+  </div>
+</main>
+</body>
+</html>

@@ -7741,7 +7741,7 @@ def g1_bench(monkeypatch):
     return bench
 
 
-def _g1_eval_cfg(monkeypatch):
+def _g1_eval_cfg(monkeypatch, config_name="realworld_g1_joint_eval"):
     from hydra import compose, initialize_config_dir
 
     from rlinf.config import validate_eval_env_cfg, validate_only_eval_rollout_model
@@ -7751,12 +7751,289 @@ def _g1_eval_cfg(monkeypatch):
         version_base=None, config_dir=str(_ROOT / "evaluations/realworld")
     ):
         cfg = compose(
-            config_name="realworld_g1_joint_eval",
+            config_name=config_name,
             overrides=["rollout.model.model_path=/offline/weights.safetensors"],
         )
     validate_only_eval_rollout_model(cfg.rollout.model)
     validate_eval_env_cfg(cfg, 1, 1, cfg.rollout.model.num_action_chunks)
     return cfg
+
+
+@pytest.mark.parametrize("trip", [False, True])
+def test_g1_simulation_restores_walk_mode_unless_controller_trips(g1_bench, trip):
+    from rlinf.robotics.parts.arms.unitree_g1 import open_g1_simulation
+
+    with open_g1_simulation(threading.Event()) as robot:
+        assert g1_bench.options == {
+            "net": "lo",
+            "domain_id": 0,
+            "manage_fsm": True,
+            "live_grippers": False,
+        }
+        assert g1_bench.fsm_history == [802, 801, 506]
+        if trip:
+            robot.switch_fsm(1)
+    assert g1_bench.fsm_history[3:] == ([1] if trip else [801, 802])
+    assert g1_bench.closed[-2:] == ["dds", "dds"]
+
+
+def test_telemetry_keeps_bounded_history_and_snapshots_images():
+    import cv2
+
+    from rlinf.envs.visualization import Telemetry
+
+    with closing(Telemetry(history=2)) as stream:
+        frame = np.full((24, 32, 3), 180, dtype=np.uint8)
+        stream.publish({"input.force": 0}, {"side": frame}, executed=False)
+        frame.fill(0)
+        stream.publish({"live.force": 1}, elapsed=0.1)
+        stream.publish({"command.force": 2}, elapsed=0.2)
+        assert [f["seq"] for f in stream.since()["frames"]] == [2, 3]
+        assert stream.since(2)["frames"][0]["values"] == {"command.force": 2}
+        assert _wait_until(lambda: stream.image("side") is not None)
+        jpeg = np.frombuffer(stream.image("side"), np.uint8)
+        assert cv2.imdecode(jpeg, cv2.IMREAD_COLOR).mean() == 180
+
+
+def test_dashboard_stop_while_paused_skips_pending_action():
+    import requests
+
+    from rlinf.envs.visualization import DashboardWrapper
+
+    stopped = threading.Event()
+    paused = threading.Event()
+    with (
+        ThreadPoolExecutor(1) as pool,
+        closing(
+            DashboardWrapper(
+                gym.make("CartPole-v1"),
+                port=0,
+                stopped=stopped,
+                preview=lambda ui: ui.update(source="CartPole"),
+                pause=paused.set,
+            )
+        ) as env,
+    ):
+        try:
+            reset = pool.submit(env.reset, seed=1)
+            assert _wait_until(
+                lambda: (
+                    env.dashboard is not None
+                    and env.dashboard.status()["phase"] == "ready"
+                )
+            )
+            ui = env.dashboard
+
+            def command(name):
+                requests.post(
+                    ui.url + "/api/command", json={"command": name}, timeout=2
+                ).raise_for_status()
+
+            command("start")
+            initial, _ = reset.result(timeout=2)
+            command("pause")
+            step = pool.submit(env.step, 1)
+            assert paused.wait(timeout=2)
+            assert _wait_until(lambda: ui.status()["phase"] == "paused")
+            command("stop")
+            obs, reward, terminated, truncated, _ = step.result(timeout=2)
+            assert truncated and not terminated and reward == 0
+            np.testing.assert_array_equal(obs, initial)
+            np.testing.assert_allclose(env.unwrapped.state, initial)
+        finally:
+            stopped.set()
+
+
+def test_dashboard_serves_local_assets_and_isolates_commands():
+    import requests
+
+    from rlinf.envs.visualization import Dashboard
+
+    with closing(Dashboard(0)) as ui, closing(Dashboard(0)) as other:
+        ui.update(phase="ready")
+        for path in ("/", "/app.css", "/app.js"):
+            assert requests.get(ui.url + path, timeout=2).ok
+        url = ui.url + "/api/command"
+        assert (
+            requests.post(url, json={"command": "pause"}, timeout=2).status_code == 409
+        )
+        assert (
+            requests.post(
+                url,
+                json={"command": "start"},
+                headers={"Origin": "https://example.org"},
+                timeout=2,
+            ).status_code
+            == 403
+        )
+        assert (
+            requests.post(url, json={"command": "start"}, timeout=2).status_code == 202
+        )
+        assert ui.next_command() == "start"
+        assert other.next_command() is None
+        port = int(ui.url.rsplit(":", 1)[1])
+    with closing(Dashboard(port)) as fresh:
+        assert fresh.status()["steps"] == 0
+
+
+@pytest.fixture
+def g1_dataset_cfg(monkeypatch, tmp_path):
+    import shutil
+
+    import cv2
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    dataset = pytest.importorskip("g1_deploy.core.dataset")
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("g1_deploy dataset video decoding requires ffmpeg and ffprobe")
+
+    # Two source frames at 15 Hz span four 30 Hz control ticks.
+    meta = tmp_path / "meta"
+    (meta / "episodes/chunk-000").mkdir(parents=True)
+    (meta / "info.json").write_text('{"fps": 15}')
+    episode = {
+        "length": 2,
+        "tasks": ["Clean the plates"],
+        "data/chunk_index": 0,
+        "data/file_index": 0,
+    }
+    for index, camera in enumerate(dataset.JOINT_MODEL_CAMERAS):
+        prefix = f"videos/{camera}"
+        episode[f"{prefix}/chunk_index"] = 0
+        episode[f"{prefix}/file_index"] = 0
+        episode[f"{prefix}/from_timestamp"] = 0.0
+        path = tmp_path / prefix / "chunk-000/file-000.mp4"
+        path.parent.mkdir(parents=True)
+        video = cv2.VideoWriter(
+            str(path), cv2.VideoWriter_fourcc(*"mp4v"), 15, (32, 32)
+        )
+        for _ in range(2):
+            frame = np.zeros((32, 32, 3), np.uint8)
+            frame[:, :, 2 - index] = 255
+            video.write(frame)
+        video.release()
+    pq.write_table(
+        pa.Table.from_pylist([episode]), meta / "episodes/chunk-000/file-000.parquet"
+    )
+    path = tmp_path / "data/chunk-000/file-000.parquet"
+    path.parent.mkdir(parents=True)
+    pq.write_table(
+        pa.table(
+            {
+                "index": [0, 1],
+                "episode_index": [0, 0],
+                "observation.state.left_ee_pose_gripper_base": [[1, 2, 3, 0, 0, 0]] * 2,
+                "observation.state.right_ee_pose_gripper_base": [[4, 5, 6, 0, 0, 0]]
+                * 2,
+                "observation.state.left_gripper": [1.0, 2.0],
+                "observation.state.right_gripper": [3.0, 4.0],
+                "observation.state.lower_body": [list(range(15))] * 2,
+            }
+        ),
+        path,
+    )
+    cfg = _g1_eval_cfg(monkeypatch, "realworld_g1_dataset_joint_eval")
+    cfg.env.eval.override_cfg.dataset_dir = str(tmp_path)
+    cfg.env.eval.override_cfg.output_dir = str(tmp_path)
+    return cfg
+
+
+def test_g1_dataset_dashboard_controls_and_exports(g1_dataset_cfg):
+    import requests
+
+    from rlinf.envs.real import RealWorldEnv
+
+    cfg = g1_dataset_cfg.env.eval
+    cfg.override_cfg.dashboard_port = 0
+    with (
+        ThreadPoolExecutor(1) as pool,
+        closing(RealWorldEnv(cfg, 1, 0, 1, None)) as env,
+    ):
+        try:
+            reset = pool.submit(env.reset)
+
+            def dashboard():
+                return env.env.envs[0].get_wrapper_attr("dashboard")
+
+            assert _wait_until(
+                lambda: (
+                    dashboard() is not None and dashboard().status()["phase"] == "ready"
+                ),
+                timeout=10,
+            )
+            ui = dashboard()
+
+            def command(name):
+                requests.post(
+                    ui.url + "/api/command", json={"command": name}, timeout=2
+                ).raise_for_status()
+
+            assert not reset.done()
+            assert _wait_until(lambda: len(ui.telemetry.since()["cameras"]) == 3)
+            assert requests.get(
+                ui.url + "/api/image/head_stereo_left", timeout=2
+            ).content.startswith(b"\xff\xd8")
+            assert ui.telemetry.since()["frames"][0]["executed"] is False
+            command("start")
+            reset.result(timeout=3)
+            command("pause")
+            actions = np.arange(240, dtype=np.float32).reshape(1, 6, 40)
+            step = pool.submit(env.chunk_step, actions)
+            assert _wait_until(lambda: ui.status()["phase"] == "paused")
+            assert ui.status()["steps"] == 0
+            command("start")
+            assert _wait_until(lambda: ui.status()["phase"] == "completed")
+            assert ui.status()["steps"] == 4
+            assert ui.status()["inferences"] == 1
+            frames = requests.get(ui.url + "/api/telemetry?after=1", timeout=2).json()[
+                "frames"
+            ]
+            assert len(frames) == 4
+            assert frames[0]["values"]["input.ee.left.x"] == 1
+            assert frames[0]["values"]["command.ee.left.x"] == 0
+            data = requests.get(ui.url + "/api/export/trace.npz", timeout=2).content
+            with np.load(io.BytesIO(data)) as trace:
+                np.testing.assert_array_equal(trace["policy_action"], actions[0, :4])
+            command("exit")
+            assert step.result(timeout=3)[3][0, -1]
+        finally:
+            env.request_stop()
+
+
+def test_g1_dataset_eval_reads_joint_views_and_stops_mid_chunk(
+    g1_dataset_cfg, tmp_path
+):
+    from rlinf.envs.real import RealWorldEnv
+
+    cfg = g1_dataset_cfg
+    cfg.env.eval.override_cfg.headless = True
+    with closing(RealWorldEnv(cfg.env.eval, 1, 0, 1, None)) as env:
+        obs, _ = env.reset()
+        assert obs["task_descriptions"] == ["Clean the plates"]
+        np.testing.assert_array_equal(
+            obs["states"][0],
+            [1, 2, 3, 1, 0, 0, 0, 1, 0, 4, 5, 6, 1, 0, 0, 0, 1, 0, 1, 3, *range(15)],
+        )
+        assert obs["main_images"][0, 0, 0].argmax() == 0
+        np.testing.assert_array_equal(
+            obs["extra_view_images"][0, :, 0, 0].argmax(-1), [1, 2]
+        )
+        actions = np.arange(240, dtype=np.float32).reshape(1, 6, 40)
+        _, _, _, truncated, infos = env.chunk_step(actions)
+        assert truncated.tolist() == [[False, False, False, True]]
+        assert infos[-1]["episode"]["episode_len"].item() == 4
+        with np.load(tmp_path / "trace.npz") as trace:
+            np.testing.assert_array_equal(trace["policy_action"], actions[0, :4])
+            assert trace["publication_monotonic_s"].shape == (4,)
+            assert np.all(np.diff(trace["publication_monotonic_s"]) > 0)
+            np.testing.assert_array_equal(
+                trace["state_input.left_gripper"], [1, 1, 2, 2]
+            )
+            np.testing.assert_array_equal(trace["action.pivot"], actions[0, :4, -7:])
+        env.reset()
+        env.request_stop()
+        assert env.step(actions[:, 0])[3].all()
 
 
 def test_g1_realworld_eval_records_wbc_chunk_and_ordered_views(
@@ -7832,6 +8109,67 @@ def test_g1_no_commands_during_warmup_or_after_episode_end(g1_bench, monkeypatch
         env.reset()
         env.chunk_step(np.ones((1, 3, 40), dtype=np.float32))
         assert len(g1_bench.inputs) == 1
+
+
+@pytest.mark.parametrize("hz", [30, 10])
+def test_g1_command_period_includes_ik_and_restarts_after_stalls(
+    g1_bench, monkeypatch, hz
+):
+    from g1_deploy.joint import kinematics
+    from g1_deploy.smpl import robot
+
+    from rlinf.envs.real.unitree_g1 import joint
+    from rlinf.robotics import G1RobotConfig
+
+    now = 0.0
+    period = 1 / hz
+    costs = iter([0.005, 0.020, 0.002, 0.150, 0.003, 0.005, 0.010, 0.002, 0.004])
+    camera_delay = 0.0
+
+    def wait(delay):
+        nonlocal now
+        now += delay
+        return False
+
+    def solve(*args, **kwargs):
+        nonlocal now
+        now += next(costs)
+        return g1_bench.solve(*args, **kwargs)
+
+    def camera(*args, **kwargs):
+        stream = g1_bench.camera(*args, **kwargs)
+
+        def read(timeout=5):
+            nonlocal now, camera_delay
+            now += camera_delay
+            camera_delay = 0.0
+            return stream.read(timeout)
+
+        return SimpleNamespace(read=read, close=stream.close)
+
+    monkeypatch.setattr(joint, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(kinematics, "xyzrpy_action_to_all_actions", solve)
+    monkeypatch.setattr(robot, "ImageStream", camera)
+    with joint.G1JointEnv(
+        {"control_hz": hz}, None, _robot_info(G1RobotConfig(0)), 0
+    ) as env:
+        monkeypatch.setattr(env._stopped, "wait", wait)
+        env.reset()
+        action = env.get_hold_action()
+        ticks = []
+        for step in range(9):
+            if step == 5:
+                now += 0.4
+            if step == 7:
+                camera_delay = 0.080
+            assert not env.step(action)[3]
+            ticks.append(now)
+        intervals = np.diff(ticks)
+        np.testing.assert_allclose(intervals[[0, 1, 3, 5]], period)
+        assert intervals[2] >= 0.150
+        assert intervals[4] == pytest.approx(0.405)
+        assert intervals[6] == pytest.approx(period + 0.080)
+        assert intervals[7] >= period - 0.001 - 1e-9
 
 
 @pytest.mark.parametrize(("width", "pivot"), [(14, True), (21, True), (40, False)])

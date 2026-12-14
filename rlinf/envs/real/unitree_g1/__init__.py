@@ -16,9 +16,16 @@
 
 from rlinf.envs.real.registry import register_tasks
 
+from .dataset import G1DatasetJointEnv
 from .joint import G1JointEnv, G1JointEnvConfig
 
-TASKS = {"G1JointEnv-v1": G1JointEnv}
+TASKS = {"G1JointEnv-v1": G1JointEnv, "G1DatasetJointEnv-v1": G1DatasetJointEnv}
 _ENTRY_POINTS = register_tasks(__name__, globals(), TASKS)
 
-__all__ = ["TASKS", "G1JointEnv", "G1JointEnvConfig", *_ENTRY_POINTS]
+__all__ = [
+    "TASKS",
+    "G1DatasetJointEnv",
+    "G1JointEnv",
+    "G1JointEnvConfig",
+    *_ENTRY_POINTS,
+]
