@@ -122,7 +122,7 @@ class _VllmInterface(Qwen3VLInterface):
     """Reuse StarVLA prompt construction and substitute vLLM for the Qwen forward."""
 
     def __init__(self, config: DictConfig, cfg: DictConfig) -> None:
-        super().__init__(config)
+        super().__init__(config, cache_prompts=True)
         base = config.framework.qwenvl.base_vlm
         text_config = AutoConfig.from_pretrained(base).text_config
         projector = config.framework.robot_state_projector
@@ -141,49 +141,11 @@ class _VllmInterface(Qwen3VLInterface):
                 },
                 strict=True,
             )
-        self._prompts = {}
         self.engine = _EngineClient(
             cfg, base, config.framework.qwenvl.get("attn_implementation", "sdpa")
         )
 
-    def build_qwenvl_inputs(
-        self,
-        images: list,
-        instructions: list[str],
-        *,
-        image_roles: list,
-        arm_types: list[str],
-        add_generation_prompt: bool,
-    ) -> dict[str, torch.Tensor]:
-        """Reuse tokenized prompts for repeated camera layouts, always encoding fresh pixels."""
-        key = (
-            tuple(instructions),
-            tuple(tuple(roles) for roles in image_roles),
-            tuple(arm_types),
-            add_generation_prompt,
-            tuple(tuple(view.size for view in views) for views in images),
-        )
-        if key in self._prompts:
-            pixels = self.processor.image_processor(
-                images=[view for views in images for view in views],
-                device=self.model.device,
-                return_tensors="pt",
-            )
-            return dict(self._prompts[key], pixel_values=pixels.pixel_values)
-        inputs = super().build_qwenvl_inputs(
-            images,
-            instructions,
-            image_roles=image_roles,
-            arm_types=arm_types,
-            add_generation_prompt=add_generation_prompt,
-        )
-        if len(self._prompts) >= 8:
-            self._prompts.pop(next(iter(self._prompts)))
-        self._prompts[key] = {k: v for k, v in inputs.items() if k != "pixel_values"}
-        return inputs
-
     def _apply(self, fn, recurse=True):
-        self._prompts.clear()
         super()._apply(fn, recurse=recurse)
         if self.engine.device is not None and self.model.device != self.engine.device:
             self.engine.close()
@@ -221,104 +183,9 @@ class _VllmInterface(Qwen3VLInterface):
         return SimpleNamespace(hidden_states=(hidden,))
 
 
-class _GraphActionHead(torch.nn.Module):
-    """Replay singleton, unpadded action chunks with a dynamic RTC prefix."""
-
-    def __init__(self, head: torch.nn.Module) -> None:
-        super().__init__()
-        self.head = head
-        self.graphs = {}
-
-    def _apply(self, fn, recurse=True):
-        self.graphs = {}
-        return super()._apply(fn, recurse=recurse)
-
-    def _sample(self, inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        return {"actions": self.head.sample(**inputs)}
-
-    def predict_action(
-        self,
-        vl_embs: torch.Tensor,
-        *,
-        action_mask: torch.Tensor,
-        encoder_attention_mask: torch.Tensor,
-        body_type_ids: torch.Tensor,
-        action_prefix: torch.Tensor | None,
-        inference_delay: int,
-    ) -> torch.Tensor:
-        """Use the native padded sampler for batches with multiple observations."""
-        from rlinf.utils.cuda_graph import (
-            CUDAGraphManager,
-            GraphCaptureSpec,
-            clone_tensor_tree,
-        )
-
-        head = self.head
-        if vl_embs.shape[0] != 1 or not encoder_attention_mask.all():
-            return head.predict_action(
-                vl_embs,
-                action_mask=action_mask,
-                encoder_attention_mask=encoder_attention_mask,
-                body_type_ids=body_type_ids,
-                action_prefix=action_prefix,
-                inference_delay=inference_delay,
-            )
-        if not self.graphs:
-            # StarVLA runs these projections under FP32 autocast. Convert once to
-            # avoid recasting the same BF16 weights on every denoising step.
-            for layer in head.model.transformer_blocks.modules():
-                if isinstance(layer, torch.nn.Linear):
-                    layer.float()
-
-        length = vl_embs.shape[1]
-        inputs = {"features": vl_embs, "mask": action_mask, "body": body_type_ids}
-        if length not in self.graphs:
-            manager = CUDAGraphManager(vl_embs.device, create_graph_pool=False)
-
-            def capture(name: str, data: dict[str, torch.Tensor]) -> None:
-                manager.capture(
-                    GraphCaptureSpec(
-                        name=name,
-                        func=self._sample,
-                        inputs=clone_tensor_tree(data),
-                        external_inputs=set(data),
-                        warmup_iters=1,
-                    )
-                )
-
-            # Warm both modes before the first replan, preserving the caller's RNG.
-            with torch.random.fork_rng(devices=[vl_embs.device]):
-                capture("regular", inputs)
-                if head.rtc and head.max_delay > 0:
-                    capture(
-                        "rtc",
-                        dict(
-                            inputs,
-                            prefix=vl_embs.new_zeros(
-                                (1, head.action_horizon, head.action_output_dim),
-                                dtype=torch.float32,
-                            ),
-                            committed=vl_embs.new_zeros(
-                                head.action_horizon, dtype=torch.bool
-                            ),
-                        ),
-                    )
-            if len(self.graphs) >= 4:
-                self.graphs.pop(next(iter(self.graphs)))
-            self.graphs[length] = manager
-
-        manager = self.graphs[length]
-        if inference_delay:
-            inputs["prefix"], inputs["committed"] = head.rtc_inputs(
-                action_prefix, inference_delay
-            )
-            return manager.replay("rtc", inputs)["actions"]
-        return manager.replay("regular", inputs)["actions"]
-
-
-def build_vllm_components(
+def build_vllm_interface(
     config: DictConfig, cfg: DictConfig, head: torch.nn.Module
-) -> tuple[torch.nn.Module, torch.nn.Module]:
+) -> _VllmInterface:
     """Load just the policy-side weights. The engine owns the Qwen backbone."""
     prefix = "action_model."
     with safe_open(cfg.model_path, framework="pt") as weights:
@@ -330,4 +197,4 @@ def build_vllm_components(
             },
             strict=True,
         )
-    return _VllmInterface(config, cfg), _GraphActionHead(head)
+    return _VllmInterface(config, cfg)

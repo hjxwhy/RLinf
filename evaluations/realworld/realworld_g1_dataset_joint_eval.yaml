@@ -49,6 +49,8 @@ env:
   eval:
     env_type: real
     setup_ros: false
+    # Capture the policy graphs on synthetic inputs before the dashboard opens.
+    warmup_policy: true
     total_num_envs: 1
     auto_reset: false
     early_stop_on_done: true
@@ -85,5 +87,7 @@ rollout:
   pipeline_stage_num: 1
   model:
     unnorm_key: 410_g1_without_ir_rec
+    # Use fp32 for reference comparisons. TF32 can change predicted actions.
+    action_head_graph: tf32
     # Override the training host's Qwen path when it isn't mounted on rollout.
     base_vlm: null

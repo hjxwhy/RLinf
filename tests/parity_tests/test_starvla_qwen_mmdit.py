@@ -96,17 +96,22 @@ def _policy_obs(obs):
     }
 
 
-@pytest.mark.skipif(
-    not os.getenv("STARVLA_MMDIT_CHECKPOINT"),
-    reason="Requires Unitree QwenMMDiT weights and its CUDA runtime.",
-)
-def test_unitree_wbc_inference_matches_starvla():
-    """Replay regular, RTC and batched requests recorded from StarVLA 585dd40."""
+@pytest.fixture
+def unitree_cfg():
+    if not os.getenv("STARVLA_MMDIT_CHECKPOINT"):
+        pytest.skip("Requires Unitree QwenMMDiT weights and its CUDA runtime.")
     repo = Path(__file__).resolve().parents[2]
     cfg = OmegaConf.load(
         repo / "examples/embodiment/config/model/starvla_qwen_mmdit.yaml"
     )
-    cfg.model_path = str(Path(os.environ["STARVLA_MMDIT_CHECKPOINT"]).resolve())
+    cfg.model_path = str(Path(os.environ["STARVLA_MMDIT_CHECKPOINT"]).absolute())
+    cfg.base_vlm = os.getenv("STARVLA_MMDIT_BASE_VLM")
+    return cfg
+
+
+def test_unitree_wbc_inference_matches_starvla(unitree_cfg):
+    """Replay regular, RTC and batched requests recorded from StarVLA 585dd40."""
+    cfg = unitree_cfg
     rng = np.random.default_rng(42)
     # Replan on fresh observations, then start a new episode after exhausting the tail.
     cursors = [None, (7, 4), (2, 15), (28, 6), (30, 4), None]
@@ -158,16 +163,54 @@ def test_unitree_wbc_inference_matches_starvla():
     np.testing.assert_array_equal(result["model_actions"].numpy(), batch_expected)
 
 
+def test_unitree_action_graph_replays_fresh_observations(unitree_cfg):
+    """Check capture, replay and a changing RTC prefix against the local eager model."""
+    rng = np.random.default_rng(42)
+    observations = [
+        _policy_obs(dict(_make_obs(rng), instruction="Pick up the object."))
+        for _ in range(4)
+    ]
+    precision = torch.get_float32_matmul_precision()
+
+    def run(graph):
+        unitree_cfg.action_head_graph = graph
+        policy = get_model(unitree_cfg).to("cuda").eval()
+        outputs = []
+        try:
+            for i, delay in enumerate((0, 0, 4, 2)):
+                context = None
+                if delay:
+                    context = RTCGuidanceContext(
+                        outputs[-1]["model_actions"],
+                        7,
+                        delay,
+                        outputs[-1]["rtc_anchor"],
+                    )
+                torch.manual_seed(713 + i)
+                _, result = policy.predict_action_batch(
+                    observations[i], rtc_context=context
+                )
+                assert torch.get_float32_matmul_precision() == precision
+                assert result["guidance_applied"] == bool(delay)
+                outputs.append(result)
+            if graph:
+                assert len(policy.model.action_model.graphs) == 1
+            return torch.cat([out["model_actions"] for out in outputs])
+        finally:
+            policy.model.close()
+
+    reference = run(None)
+    torch.testing.assert_close(run("fp32"), reference, rtol=0, atol=0)
+    fast = run("tf32")
+    assert (reference - fast).norm() / reference.norm() < 0.02
+
+
 @pytest.mark.skipif(
-    not (os.getenv("STARVLA_MMDIT_CHECKPOINT") and os.getenv("STARVLA_VLLM_PYTHON")),
-    reason="Requires the Unitree checkpoint, a CUDA GPU and the vLLM interpreter.",
+    not os.getenv("STARVLA_VLLM_PYTHON"),
+    reason="Requires the vLLM interpreter.",
 )
-def test_unitree_vllm_backbone_and_actions():
-    cfg = OmegaConf.load(
-        Path(__file__).resolve().parents[2]
-        / "examples/embodiment/config/model/starvla_qwen_mmdit.yaml"
-    )
-    cfg.model_path = str(Path(os.environ["STARVLA_MMDIT_CHECKPOINT"]).resolve())
+def test_unitree_vllm_backbone_and_actions(unitree_cfg):
+    cfg = unitree_cfg
     cfg.vllm_python = os.environ["STARVLA_VLLM_PYTHON"]
     rng = np.random.default_rng(42)
     first, second = [

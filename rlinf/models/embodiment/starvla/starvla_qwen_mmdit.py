@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -246,6 +248,124 @@ class QwenMMDiTPolicy(torch.nn.Module, BasePolicy):
         }
 
 
+class _GraphActionHead(torch.nn.Module):
+    """Replay singleton, unpadded action chunks with a dynamic RTC prefix."""
+
+    def __init__(self, head: torch.nn.Module, precision: str | None) -> None:
+        super().__init__()
+        self.head = head
+        self.precision = precision
+        self.graphs = {}
+
+    def _apply(self, fn, recurse=True):
+        self.graphs = {}
+        return super()._apply(fn, recurse=recurse)
+
+    @contextmanager
+    def _capture_precision(self) -> Iterator[None]:
+        # The graph retains the chosen GEMM kernels after the worker restores its settings.
+        if self.precision is None:
+            yield
+            return
+        previous = torch.get_float32_matmul_precision()
+        try:
+            torch.set_float32_matmul_precision(
+                "high" if self.precision == "tf32" else "highest"
+            )
+            yield
+        finally:
+            torch.set_float32_matmul_precision(previous)
+
+    def _sample(self, inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        return {"actions": self.head.sample(**inputs)}
+
+    def predict_action(
+        self,
+        vl_embs: torch.Tensor,
+        *,
+        action_mask: torch.Tensor,
+        encoder_attention_mask: torch.Tensor,
+        body_type_ids: torch.Tensor,
+        action_prefix: torch.Tensor | None,
+        inference_delay: int,
+    ) -> torch.Tensor:
+        """Use the native padded sampler for batches with multiple observations."""
+        from rlinf.utils.cuda_graph import (
+            CUDAGraphManager,
+            GraphCaptureSpec,
+            clone_tensor_tree,
+        )
+
+        head = self.head
+        if (
+            vl_embs.device.type != "cuda"
+            or vl_embs.shape[0] != 1
+            or not encoder_attention_mask.all()
+        ):
+            return head.predict_action(
+                vl_embs,
+                action_mask=action_mask,
+                encoder_attention_mask=encoder_attention_mask,
+                body_type_ids=body_type_ids,
+                action_prefix=action_prefix,
+                inference_delay=inference_delay,
+            )
+        if not self.graphs:
+            # StarVLA runs these projections under FP32 autocast. Convert once to
+            # avoid recasting the same BF16 weights on every denoising step.
+            for layer in head.model.transformer_blocks.modules():
+                if isinstance(layer, torch.nn.Linear):
+                    layer.float()
+
+        length = vl_embs.shape[1]
+        inputs = {"features": vl_embs, "mask": action_mask, "body": body_type_ids}
+        if length not in self.graphs:
+            manager = CUDAGraphManager(vl_embs.device, create_graph_pool=False)
+
+            def capture(name: str, data: dict[str, torch.Tensor]) -> None:
+                manager.capture(
+                    GraphCaptureSpec(
+                        name=name,
+                        func=self._sample,
+                        inputs=clone_tensor_tree(data),
+                        external_inputs=set(data),
+                        warmup_iters=1,
+                    )
+                )
+
+            # Warm both modes before the first replan, preserving the caller's RNG.
+            with (
+                torch.random.fork_rng(devices=[vl_embs.device]),
+                self._capture_precision(),
+            ):
+                capture("regular", inputs)
+                if head.rtc and head.max_delay > 0:
+                    capture(
+                        "rtc",
+                        dict(
+                            inputs,
+                            prefix=vl_embs.new_zeros(
+                                (1, head.action_horizon, head.action_output_dim),
+                                dtype=torch.float32,
+                            ),
+                            committed=vl_embs.new_zeros(
+                                head.action_horizon, dtype=torch.bool
+                            ),
+                        ),
+                    )
+            if len(self.graphs) >= 4:
+                self.graphs.pop(next(iter(self.graphs)))
+            self.graphs[length] = manager
+
+        manager = self.graphs[length]
+        if inference_delay:
+            inputs["prefix"], inputs["committed"] = head.rtc_inputs(
+                action_prefix, inference_delay
+            )
+            return manager.replay("rtc", inputs)["actions"]
+        return manager.replay("regular", inputs)["actions"]
+
+
 class QwenMMDiT(torch.nn.Module):
     """Run the Qwen state-token backbone and the Unitree flow-matching head."""
 
@@ -263,20 +383,25 @@ class QwenMMDiT(torch.nn.Module):
                 "Unitree QwenMMDiT requires the robot state projector and disabled OmniVGGT fusion."
             )
         backend = cfg.get("backbone_backend", "eager")
+        graph = cfg.get("action_head_graph")
+        if graph not in (None, "fp32", "tf32"):
+            raise ValueError(
+                f"Expected action_head_graph to be null, fp32 or tf32, got {graph!r}."
+            )
         head = MMDiTFlowmatchingActionHead(config)
         self.body_id = head.embodiment_map["unitree"]
         if backend == "vllm":
-            from .starvla_vllm import build_vllm_components
+            from .starvla_vllm import build_vllm_interface
 
-            self.qwen_vl_interface, self.action_model = build_vllm_components(
-                config, cfg, head
-            )
+            self.qwen_vl_interface = build_vllm_interface(config, cfg, head)
         elif backend == "eager":
             from safetensors.torch import load_file
 
             from .qwen3_vl import EagerQwen3VL
 
-            self.qwen_vl_interface = EagerQwen3VL(config)
+            self.qwen_vl_interface = EagerQwen3VL(
+                config, cache_prompts=graph is not None
+            )
             self.action_model = head
             self.load_state_dict(load_file(cfg.model_path), strict=True)
         else:
@@ -284,6 +409,8 @@ class QwenMMDiT(torch.nn.Module):
                 f"Expected eager or vllm backbone_backend, got {backend!r}."
             )
         self._uses_vllm = backend == "vllm"
+        if self._uses_vllm or graph is not None:
+            self.action_model = _GraphActionHead(head, graph)
 
     def predict_action(
         self,
@@ -339,10 +466,11 @@ class QwenMMDiT(torch.nn.Module):
             return {"normalized_actions": actions.detach().cpu().numpy()}
 
     def close(self) -> None:
-        """Release captured graphs and the private engine when using vLLM."""
-        if self._uses_vllm:
-            with self._inference_lock:
+        """Release captured graphs and any private vLLM engine."""
+        with self._inference_lock:
+            if isinstance(self.action_model, _GraphActionHead):
                 self.action_model.graphs.clear()
+            if self._uses_vllm:
                 self.qwen_vl_interface.engine.close()
 
 
