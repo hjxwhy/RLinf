@@ -21,6 +21,7 @@ rollout worker, hiding inference latency behind control execution.
 
 import time
 from collections import defaultdict, deque
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -40,6 +41,25 @@ from rlinf.envs.utils import get_env_attr
 from rlinf.scheduler import Channel
 from rlinf.scheduler.collective import AsyncRouteWork
 from rlinf.workers.env.env_worker import EnvWorker
+
+
+@dataclass
+class _PendingReplan:
+    """Keep the send acknowledgement off the control path and surface send failures."""
+
+    request: AsyncRouteWork
+    response: AsyncRouteWork
+
+    def done(self) -> bool:
+        if not self.request.done():
+            return False
+        # A failed send will never produce a response.
+        self.request.wait()
+        return self.response.done()
+
+    def wait(self) -> RTCActionResponse:
+        self.request.wait()
+        return self.response.wait()
 
 
 class RTCEnvWorker(EnvWorker):
@@ -99,13 +119,14 @@ class RTCEnvWorker(EnvWorker):
 
     def send_rtc_request(
         self, rollout_channel: Channel, rtc_request: RTCRequest, mode: str = "eval"
-    ) -> None:
-        """Send an RTC bootstrap/replan request to the mapped rollout worker."""
+    ) -> AsyncRouteWork | None:
+        """Return a send handle for replans and finish bootstrap and stop sends inline."""
         assert mode == "eval", "RTC requests are only supported in eval mode."
-        self.send_to(
+        return self.send_to(
             group_name=self.cfg.rollout.group_name,
             channel=rollout_channel,
             data=rtc_request,
+            async_op=rtc_request.request_type == "replan",
             mode=mode,
             tag="rtc",
             route_key=0,
@@ -133,7 +154,7 @@ class RTCEnvWorker(EnvWorker):
         return work.wait()
 
     def _wait_for_response(
-        self, work: AsyncRouteWork, cooperative: bool
+        self, work: AsyncRouteWork | _PendingReplan, cooperative: bool
     ) -> RTCActionResponse | None:
         """Let closing an env interrupt an outstanding rollout receive."""
         while cooperative and not work.done():
@@ -347,7 +368,7 @@ class RTCEnvWorker(EnvWorker):
                 ):
                     predicted_delay_steps = int(max(delay_buffer))
                     # Request the next chunk without blocking control execution.
-                    self.send_rtc_request(
+                    pending_send = self.send_rtc_request(
                         rollout_channel,
                         RTCRequest(
                             obs=self._copy_rtc_obs(
@@ -362,8 +383,11 @@ class RTCEnvWorker(EnvWorker):
                         ),
                         mode="eval",
                     )
-                    pending_rtc_response = self.recv_rtc_response(
-                        input_channel, mode="eval", async_op=True
+                    pending_rtc_response = _PendingReplan(
+                        pending_send,
+                        self.recv_rtc_response(
+                            input_channel, mode="eval", async_op=True
+                        ),
                     )
                     request_start_step = episode_step
 

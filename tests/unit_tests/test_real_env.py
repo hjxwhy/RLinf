@@ -8272,13 +8272,17 @@ def test_g1_failed_connection_releases_dds(g1_bench):
     assert g1_bench.closed.count("robot") == 2
 
 
-def test_g1_rtc_stops_before_repeating_mobile_base_velocity(g1_bench, monkeypatch):
+@pytest.mark.parametrize("delay", [None, 1, 2, "send_failure"])
+def test_g1_rtc_stops_before_repeating_mobile_base_velocity(
+    g1_bench, monkeypatch, delay
+):
     import asyncio
     import inspect
 
     from rlinf.data.schema.embodied_types import RTCActionResponse
     from rlinf.envs.real import RealWorldEnv
     from rlinf.robotics import G1RobotConfig
+    from rlinf.scheduler.collective import AsyncRouteWork
     from rlinf.workers.env.rtc_env_worker import RTCEnvWorker
 
     cfg = _g1_eval_cfg(monkeypatch)
@@ -8292,26 +8296,61 @@ def test_g1_rtc_stops_before_repeating_mobile_base_velocity(g1_bench, monkeypatc
     worker.eval_chunk_pause_seconds = 0
     worker.model_cfg = cfg.rollout.model
     worker.eval_assignment = SimpleNamespace(cfg=cfg.env.eval)
-    worker.send_rtc_request = lambda *a, **kw: None
-    responses = iter(
-        [
+    requests = []
+
+    def send(*, channel, data, async_op, **kwargs):
+        channel.append(data)
+        assert async_op == (data.request_type == "replan")
+        if not async_op:
+            return None
+
+        def acknowledge(_):
+            if delay == "send_failure":
+                raise ConnectionError("RTC send failed")
+
+        return AsyncRouteWork([], acknowledge)
+
+    worker.send_to = send
+    worker.recv_from = lambda *, channel, **kw: next(channel)
+
+    def chunk(chunk_id, velocities):
+        actions = torch.ones((1, len(velocities), 40))
+        actions[0, :, -7] = torch.tensor(velocities)
+        return RTCActionResponse(actions=actions, chunk_id=chunk_id)
+
+    expected = [0.1, 0.2]
+    if isinstance(delay, int):
+        expected += [0.3, 0.4, 0.5]
+    responses = [
+        SimpleNamespace(
+            done=lambda: True, wait=lambda: RTCActionResponse(actions=None)
+        ),
+        SimpleNamespace(done=lambda: True, wait=lambda: chunk(0, expected[:3])),
+    ]
+    if isinstance(delay, int):
+        # A late replan must skip exactly the steps executed since its observation.
+        responses.append(
             SimpleNamespace(
-                done=lambda: True, wait=lambda: RTCActionResponse(actions=None)
-            ),
-            SimpleNamespace(
-                done=lambda: True,
-                wait=lambda: RTCActionResponse(actions=torch.ones((1, 2, 40))),
-            ),
-            SimpleNamespace(done=lambda: False),
-        ]
-    )
-    worker.recv_rtc_response = lambda *a, **kw: next(responses)
+                done=lambda: len(g1_bench.inputs) >= 1 + delay,
+                wait=lambda: chunk(1, [-1.0] * delay + expected[1 + delay :]),
+            )
+        )
+    responses.append(SimpleNamespace(done=lambda: False))
+    evaluate = inspect.unwrap(RTCEnvWorker.evaluate)
     info = SimpleNamespace(hardware_infos=[_robot_info(G1RobotConfig(0))])
     with closing(RealWorldEnv(cfg.env.eval, 1, 0, 1, info)) as env:
         worker.eval_env_list = [env]
+        if delay == "send_failure":
+            with pytest.raises(ConnectionError, match="RTC send failed"):
+                asyncio.run(evaluate(worker, iter(responses), requests))
+            assert len(g1_bench.inputs) == 2
+            return
         with pytest.raises(TimeoutError, match="exhausted"):
-            asyncio.run(inspect.unwrap(RTCEnvWorker.evaluate)(worker, None, None))
-        assert len(g1_bench.inputs) == 2
+            asyncio.run(evaluate(worker, iter(responses), requests))
+        velocities = [targets["action.pivot"][0] for targets, _ in g1_bench.inputs]
+        np.testing.assert_allclose(velocities, expected)
+        horizons = [r.executed_horizon for r in requests if r.request_type == "replan"]
+        assert horizons == ([1] if delay is None else [1, delay])
         assert env.step(np.ones((1, 40)))[3].all()
 
         # An interrupted bootstrap must not block shutdown on a missing peer.
@@ -8319,8 +8358,6 @@ def test_g1_rtc_stops_before_repeating_mobile_base_velocity(g1_bench, monkeypatc
             worker.should_stop = True
             return SimpleNamespace(done=lambda: False)
 
-        worker.recv_rtc_response = interrupt
-        assert (
-            asyncio.run(inspect.unwrap(RTCEnvWorker.evaluate)(worker, None, None)) == {}
-        )
-        assert len(g1_bench.inputs) == 2
+        worker.recv_from = interrupt
+        assert asyncio.run(evaluate(worker, iter(()), requests)) == {}
+        assert len(g1_bench.inputs) == len(expected)
