@@ -23,6 +23,14 @@ h2 { font-size:17px; margin:0 0 12px; letter-spacing:-.25px }
 .small { font-size:12px; margin:10px 0 }
 .hint { font-size:11px; margin:13px 0 18px; line-height:1.7 }
 #message { min-height:44px; font-size:12px; overflow-wrap:anywhere }
+#instructionEditor { margin:12px 0 }
+#instructionEditor label { color:var(--ink); font-weight:600 }
+#instruction { display:block; width:100%; resize:vertical; margin:6px 0; border:1px solid #cdd8e0; border-radius:7px; padding:9px; font:inherit; color:var(--ink) }
+#instruction:focus { outline:2px solid #2563eb55; border-color:var(--blue) }
+#instructionEditor .section-heading { gap:8px; margin:0 }
+#instructionHint { margin:0; overflow-wrap:anywhere }
+#applyInstruction { white-space:nowrap; padding:6px 10px; font-size:12px; color:var(--blue) }
+#confirmTask { overflow-wrap:anywhere; white-space:pre-wrap }
 label { font-size:12px; color:var(--muted) }
 select { display:block; width:100%; border:1px solid #d5dfe6; border-radius:7px; background:#fff; color:var(--ink); font:inherit; padding:10px; margin-top:6px }
 button { font:inherit; border-radius:7px; border:1px solid #d5dfe6; background:#fff; padding:10px 12px; color:var(--ink); cursor:pointer; font-weight:550 }
@@ -33,6 +41,17 @@ button:disabled { opacity:.4; cursor:not-allowed }
 .button-row { display:flex; gap:8px; margin-top:8px }
 .button-row button { flex:1; font-size:12px }
 .danger { color:var(--red) }
+.execution { padding:14px; background:#edf5fb; border:1px solid #d5e3ef; border-radius:9px }
+.execution .section-heading { margin-bottom:6px; font-size:13px }
+.execution .small { overflow-wrap:anywhere }
+.execution .small:last-child { margin-bottom:0 }
+.execution button { width:100%; font-size:13px }
+.execution[data-mode=active], .execution[data-mode=pending] { background:#fff2ef; border-color:#e8b7ae; color:#a43132 }
+dialog { color:var(--ink); border:none; padding:26px; max-width:min(420px,90vw); border-radius:14px; box-shadow:0 14px 60px #10243344 }
+dialog::backdrop { background:#14233099 }
+dialog label { display:flex; align-items:center; gap:8px; margin:20px 0; font-weight:600; color:var(--ink) }
+#disable,#confirm { background:#a32936; color:white; border-color:#a32936 }
+#disable:hover,#confirm:hover:not(:disabled) { background:#841d28 }
 .exit { width:100%; margin-top:19px; color:var(--red); border-color:#ead3d7; font-size:12px }
 .metrics { display:grid; grid-template-columns:1fr 1fr; gap:15px; margin:10px 0 15px }
 .metrics span { display:block; font-size:11px; color:var(--muted) }

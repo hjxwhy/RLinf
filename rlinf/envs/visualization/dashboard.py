@@ -28,6 +28,7 @@ from time import time_ns
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from .execution import ExecutionPermit
 from .telemetry import Telemetry
 
 _WEB = Path(__file__).with_name("web")
@@ -61,6 +62,8 @@ class Dashboard:
             "exports": export is not None,
         }
         self._export = export
+        self.execution: ExecutionPermit | None = None
+        self._interrupt = False
         self.telemetry = Telemetry()
         self._server = ThreadingHTTPServer(("127.0.0.1", port), self._handler())
         self.url = f"http://127.0.0.1:{self._server.server_port}"
@@ -79,6 +82,10 @@ class Dashboard:
     def update(self, **values: Any) -> None:
         """Publish episode metadata or progress and retain recent messages."""
         with self._lock:
+            if "phase" in values:
+                self._interrupt = False
+                if self.execution and values["phase"] != "running":
+                    self.execution.revoke()
             if values.get("message") and values["message"] != self._status.get(
                 "message"
             ):
@@ -94,13 +101,89 @@ class Dashboard:
         """Return a snapshot of the controls, progress and events."""
         with self._lock:
             commands = _COMMANDS.get(self._status["phase"], ())
+            mode = self.execution.mode if self.execution else None
+            status = dict(self._status)
+            if mode in ("pending", "active"):
+                active = mode == "active"
+                status.update(
+                    prediction_only=False,
+                    mode_label="真机控制已授权",
+                    phase_label="正在下发" if active else "已确认 · 等待新预测",
+                    message="模型动作正在发送给机器人。"
+                    if active
+                    else "正在切换到新观测，准备下发。",
+                )
             return {
-                **self._status,
+                **status,
+                "execution": mode,
                 "events": list(self._events),
                 "commands": commands,
                 "controls_enabled": "stop" in commands or "start" in commands,
                 "exit_enabled": "exit" in commands,
             }
+
+    def instruction(self) -> tuple[int, str]:
+        """Read the operator's latest instruction and its revision together."""
+        with self._lock:
+            return self._status["instruction_revision"], self._status["instruction"]
+
+    def _submit(self, path: str, data: dict[str, Any]) -> dict[str, str] | None:
+        command = data["command"]
+        if path == "/api/execution" and command == "heartbeat":
+            if not self.execution or data.get("run_id") != self._status["run_id"]:
+                return None
+            return self.execution.request(command, data.get("key", ""))
+        with self._lock:
+            phase = self._status["phase"]
+            if path == "/api/instruction":
+                instruction = data.get("instruction")
+                revision = self._status.get("instruction_revision")
+                if (
+                    command != "apply"
+                    or revision is None
+                    or data.get("run_id") != self._status["run_id"]
+                    or data.get("revision") != revision
+                    or phase not in ("ready", "running", "paused")
+                    or self._interrupt
+                    or (self.execution and self.execution.mode != "preview")
+                    or not isinstance(instruction, str)
+                    or not 0 < len(instruction.strip()) <= 512
+                ):
+                    return None
+                if self.execution:
+                    self.execution.revoke()
+                self._status.update(
+                    instruction=instruction.strip(), instruction_revision=revision + 1
+                )
+                return {"instruction": self._status["instruction"]}
+            if path == "/api/execution":
+                if not self.execution or data.get("run_id") != self._status["run_id"]:
+                    return None
+                if command == "disable":
+                    self.execution.revoke()
+                    return {}
+                if (
+                    phase != "running"
+                    or self._interrupt
+                    or not self._status["inferences"]
+                    or self._status.get("preview_revision")
+                    != self._status.get("instruction_revision")
+                    or (
+                        command == "prepare"
+                        and data.get("revision")
+                        != self._status.get("instruction_revision")
+                    )
+                ):
+                    return None
+                return self.execution.request(command, data.get("key", ""))
+            if command not in _COMMANDS.get(phase, ()):
+                return None
+            if self.execution and command in ("pause", "stop", "exit"):
+                # Revoke at receipt, even when the env is waiting for inference.
+                self._interrupt = True
+                self.execution.revoke()
+            self._commands.put(command)
+            return {"message": "操作已提交"}
 
     def next_command(self, timeout: float = 0) -> str | None:
         """Read one operator request, waiting at most timeout seconds."""
@@ -111,6 +194,10 @@ class Dashboard:
 
     def close(self) -> None:
         """Stop accepting HTTP requests and release the port and image encoder."""
+        with self._lock:
+            self._interrupt = True
+            if self.execution:
+                self.execution.revoke()
         self._server.shutdown()
         self._server.server_close()
         self._thread.join()
@@ -158,32 +245,47 @@ class Dashboard:
                     self.send_error(404)
 
             def do_POST(self) -> None:
-                if self.path != "/api/command":
+                if self.path not in (
+                    "/api/command",
+                    "/api/execution",
+                    "/api/instruction",
+                ):
                     self.send_error(404)
                     return
                 if (
                     self.headers.get_content_type() != "application/json"
                     or self.headers.get("Origin", ui.url) != ui.url
+                    or (
+                        self.path != "/api/command"
+                        and (
+                            self.headers.get("Origin") != ui.url
+                            or self.headers.get("Host")
+                            != ui.url.removeprefix("http://")
+                        )
+                    )
                 ):
                     self.send_error(403)
                     return
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
-                    if not 0 < length <= 1024:
+                    limit = 8192 if self.path == "/api/instruction" else 1024
+                    if not 0 < length <= limit:
                         raise ValueError
                     data = json.loads(self.rfile.read(length))
                     if not isinstance(data, dict) or not isinstance(
                         data.get("command"), str
                     ):
                         raise ValueError
+                    if isinstance(data.get("instruction"), str):
+                        data["instruction"].encode("utf-8")
                 except ValueError:
                     self._json(400, {"error": "Invalid command payload"})
                     return
-                if data["command"] not in ui.status()["commands"]:
+                response = ui._submit(self.path, data)
+                if response is None:
                     self._json(409, {"error": "当前状态不支持该操作"})
                     return
-                ui._commands.put(data["command"])
-                self._json(202, {"message": "操作已提交"})
+                self._json(202, response)
 
             def _json(self, code: int, data: dict[str, Any]) -> None:
                 self._send(
@@ -199,6 +301,7 @@ class Dashboard:
                 self.send_header("Content-Type", mime)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Frame-Options", "DENY")
                 if filename:
                     self.send_header(
                         "Content-Disposition", f'attachment; filename="{filename}"'

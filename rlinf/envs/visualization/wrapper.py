@@ -43,6 +43,7 @@ class DashboardWrapper(gym.Wrapper):
         stopped: threading.Event,
         preview: Callable[[Dashboard], None],
         pause: Callable[[], None],
+        refresh: Callable[[], Any] | None = None,
         export: Callable[[str], bytes] | None = None,
     ) -> None:
         super().__init__(env)
@@ -50,6 +51,7 @@ class DashboardWrapper(gym.Wrapper):
         self._stopped = stopped
         self._preview = preview
         self._pause = pause
+        self._refresh = refresh
         self._export = export
         self.dashboard: Dashboard | None = None
 
@@ -58,8 +60,7 @@ class DashboardWrapper(gym.Wrapper):
         self._close_dashboard()
         self._stopped.clear()
         try:
-            result = self.env.reset(**kwargs)
-            self._last_obs = result[0]
+            self._last_obs, info = self.env.reset(**kwargs)
             self.dashboard = Dashboard(self._port, export=self._export)
             self._preview(self.dashboard)
             self.dashboard.update(
@@ -67,7 +68,11 @@ class DashboardWrapper(gym.Wrapper):
             )
             get_logger().info("RLinf dashboard %s", self.dashboard.url)
             self._wait_for_start(self.dashboard)
-            return result
+            if self._stopped.is_set():
+                info = {**info, "operator_truncated": True}
+            elif self._refresh is not None:
+                self._last_obs = self._refresh()
+            return self._last_obs, info
         except BaseException:
             self.close()
             raise
@@ -98,7 +103,7 @@ class DashboardWrapper(gym.Wrapper):
                 self._stopped.set()
                 self._pause()
             if self._stopped.is_set():
-                return self._last_obs, 0.0, False, True, {}
+                return self._last_obs, 0.0, False, True, {"operator_truncated": True}
             result = self.env.step(action)
             self._last_obs = result[0]
             if (result[2] or result[3]) and not self._stopped.is_set():

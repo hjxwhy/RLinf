@@ -16,6 +16,7 @@ import copy
 import os
 import pathlib
 import time
+from collections.abc import Callable
 from functools import cache, partial
 from typing import Any, Mapping, Optional, OrderedDict, Union
 
@@ -144,6 +145,10 @@ class RealWorldEnv(gym.Env):
             for env_idx in range(self.num_envs)
         ]
         self.env = NoAutoResetSyncVectorEnv(env_fns)
+        self._refresh_tasks()
+
+    def _refresh_tasks(self) -> None:
+        # Keep observations already submitted to rollout immutable.
         self.task_descriptions = list(
             self.env.call("get_wrapper_attr", "task_description")
         )
@@ -154,6 +159,15 @@ class RealWorldEnv(gym.Env):
             callable(getattr(env.unwrapped, "request_stop", None))
             for env in self.env.envs
         )
+
+    def bind_session_probe(self, probe: Callable[[], None]) -> None:
+        """Give local operator controls a way to check the rollout connection."""
+        for env in self.env.envs:
+            try:
+                bind = env.get_wrapper_attr("bind_session_probe")
+            except AttributeError:
+                continue
+            bind(probe)
 
     def set_eval_budget_steps(self, budget_steps: int) -> None:
         """Forward the evaluation step budget to any wrapped env that tracks one."""
@@ -301,7 +315,7 @@ class RealWorldEnv(gym.Env):
     ) -> tuple[Observation, EnvInfos]:
         # TODO(agent): Honor reset_state_ids for partial real-environment resets.
         raw_obs, infos = self.env.reset(seed=seed, options=options)
-
+        self._refresh_tasks()
         extracted_obs = self._wrap_obs(raw_obs)
         if env_idx is not None:
             self._reset_metrics(env_idx)
@@ -366,6 +380,8 @@ class RealWorldEnv(gym.Env):
 
         self._elapsed_steps += 1
         raw_obs, _reward, terminations, truncations, infos = self.env.step(actions)
+        if "restart_policy" in infos and np.any(infos["restart_policy"]):
+            self._refresh_tasks()
         # A null limit delegates episode boundaries to an external wrapper.
         if self.cfg.max_episode_steps is None:
             timeout_truncations = np.zeros_like(truncations, dtype=bool)
@@ -373,10 +389,11 @@ class RealWorldEnv(gym.Env):
             timeout_truncations = self.elapsed_steps >= self.cfg.max_episode_steps
         if not self.manual_episode_control_only:
             truncations = timeout_truncations
-        if "fault_truncated" in infos:
-            truncations = np.logical_or(
-                truncations, np.asarray(infos["fault_truncated"], dtype=bool)
-            )
+        for reason in ("fault_truncated", "operator_truncated"):
+            if reason in infos:
+                truncations = np.logical_or(
+                    truncations, np.asarray(infos[reason], dtype=bool)
+                )
 
         obs = self._wrap_obs(raw_obs)
         step_reward = self._calc_step_reward(_reward)
@@ -426,8 +443,8 @@ class RealWorldEnv(gym.Env):
             infos,
         )
 
-    def _notify_action_chunk_begin(self) -> None:
-        """Tell intervention wrappers a new action chunk is starting."""
+    def on_action_chunk_begin(self) -> None:
+        """Notify local wrappers when a new policy chunk becomes active."""
         for env in self.env.envs:
             try:
                 on_begin = env.get_wrapper_attr("on_action_chunk_begin")
@@ -450,7 +467,7 @@ class RealWorldEnv(gym.Env):
         raw_chunk_intervene_actions = []
         raw_chunk_intervene_flag = []
         raw_chunk_rlt_switch_flags = []
-        self._notify_action_chunk_begin()
+        self.on_action_chunk_begin()
         for i in range(chunk_size):
             actions = chunk_actions[:, i]
             extracted_obs, step_reward, terminations, truncations, infos = self.step(
@@ -467,6 +484,8 @@ class RealWorldEnv(gym.Env):
             chunk_rewards.append(step_reward)
             raw_chunk_terminations.append(terminations)
             raw_chunk_truncations.append(truncations)
+            if "restart_policy" in infos and np.any(infos["restart_policy"]):
+                break
             # A partial final evaluation chunk must not count unexecuted frames.
             if (
                 self.cfg.get("early_stop_on_done", False)

@@ -87,6 +87,11 @@ class EvalClient(ChannelSessionProxy):
         self.loop = asyncio.get_running_loop()
         self.pending: Future | None = None
 
+    def probe(self) -> None:
+        """Check the active Ray request channel without submitting a prediction."""
+        endpoint = self.endpoints[0]
+        endpoint.req_channel.qsize(key=endpoint.rank)
+
     def submit(self, batch: dict[str, Any] | RTCRequest) -> EvalWork:
         """Submit from the synchronous environment loop to the worker event loop."""
         if self.pending is not None and not self.pending.done():

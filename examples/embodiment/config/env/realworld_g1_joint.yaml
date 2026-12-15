@@ -37,6 +37,10 @@ override_cfg:
   # Dummy uses synthetic observations. Dry run reads hardware and solves IK.
   is_dummy: false
   dry_run: true
-  # Writable episodes require a fresh file containing READY after each reset
-  # prompt on the robot node. The operator manages the FSM separately.
+  # Lock preview to DDS subscribers and FK only. Requires dry_run.
+  # Otherwise join_robot.sh allows local confirmation after starting in preview.
+  observe_only: false
+  dashboard_port: 8765
+  # Without the dashboard, dry_run=false requires a fresh READY file after
+  # each reset prompt on the robot node. The operator manages the FSM separately.
   operator_confirm_file: null

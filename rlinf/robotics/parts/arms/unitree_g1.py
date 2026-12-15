@@ -163,6 +163,96 @@ def solve_g1_action(action: Action, state: Observation) -> Observation:
     return solved
 
 
+@contextmanager
+def open_g1_feedback(
+    config: G1RobotConfig, camera_max_age: float
+) -> Iterator[Callable[[], Observation]]:
+    """Subscribe to G1 feedback without constructing a command publisher."""
+    from g1_deploy.joint.ik import WBC_IK
+    from g1_deploy.joint.kinematics import xyzrpy_to_xyz6d
+    from g1_deploy.smpl.robot import ImageStream
+    from unitree_sdk2py.core.channel import ChannelFactoryInitialize, ChannelSubscriber
+    from unitree_sdk2py.idl.unitree_go.msg.dds_ import MotorStates_
+    from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowState_
+
+    feedback: dict[str, tuple[float, np.ndarray]] = {}
+    condition = threading.Condition()
+
+    def receive(name: str, msg: object) -> None:
+        if name == "body":
+            if len(msg.motor_state) < 29:
+                return
+            q = np.asarray([m.q for m in msg.motor_state[:29]], dtype=np.float64)
+        else:
+            if not msg.states:
+                return
+            q = np.array([msg.states[0].q], dtype=np.float32)
+        if np.isfinite(q).all():
+            with condition:
+                feedback[name] = (time.monotonic(), q)
+                condition.notify()
+
+    def read() -> Observation:
+        images = camera.read(timeout=camera_max_age)
+        with condition:
+            now = time.monotonic()
+            if any(now - stamp > 0.25 for stamp, _ in feedback.values()):
+                raise TimeoutError("G1 body or gripper feedback is older than 250 ms.")
+            q, left, right = (feedback[k][1] for k in ("body", "left", "right"))
+        lpose, rpose = WBC_IK.solve_fk_base(q[15:], q[:15])
+        state = {
+            "left_ee_6d": xyzrpy_to_xyz6d(lpose),
+            "right_ee_6d": xyzrpy_to_xyz6d(rpose),
+            "left_gripper": left,
+            "right_gripper": right,
+            "lower_body": q[:15],
+        }
+        return _snapshot(images, _pack_state(state))
+
+    with ExitStack() as stack:
+        ChannelFactoryInitialize(config.domain_id, config.net)
+        for name, topic, dtype in (
+            ("body", "rt/lowstate", LowState_),
+            ("left", "rt/dex1/left/state", MotorStates_),
+            ("right", "rt/dex1/right/state", MotorStates_),
+        ):
+            sub = ChannelSubscriber(topic, dtype)
+            stack.callback(sub.Close)
+            sub.Init(lambda msg, key=name: receive(key, msg), 10)
+        camera = ImageStream(
+            config.image_server,
+            config.image_port,
+            resize=IMAGE_SHAPE[1::-1],
+            max_age=camera_max_age,
+        )
+        stack.callback(camera.close)
+        camera.read()
+        with condition:
+            if not condition.wait_for(lambda: len(feedback) == 3, timeout=5):
+                raise TimeoutError(
+                    f"Expected body and both grippers, got {list(feedback)}."
+                )
+        yield read
+
+
+def _pack_state(state: Observation) -> np.ndarray:
+    return np.concatenate(
+        [_vector(state[key], width, key) for key, width in STATE_FIELDS.items()]
+    ).astype(np.float32)
+
+
+def _snapshot(images: Observation, proprio: np.ndarray) -> Observation:
+    obs = {"proprio": proprio}
+    for key, source in CAMERAS.items():
+        image = images[source]
+        if image.shape != IMAGE_SHAPE or image.dtype != np.uint8:
+            raise ValueError(
+                f"Expected {source} uint8 {IMAGE_SHAPE}, got {image.dtype} {image.shape}."
+            )
+        obs[key] = np.ascontiguousarray(image[..., ::-1])
+    return obs
+
+
 class G1Connection(Arm):
     """Drive both arms as one unit because IK and DDS share a whole-body command."""
 
@@ -186,6 +276,7 @@ class G1Connection(Arm):
         self.camera_max_age = camera_max_age
         self._gate = threading.Condition()
         self._deadline: float | None = None
+        self._publish_if_allowed: Callable[[Callable[[], None]], bool] | None = None
         self._shutdown = False
 
     @property
@@ -312,7 +403,9 @@ class G1Connection(Arm):
                     "G1 command stream stopped or expired. Reset required."
                 )
 
-    def reset(self) -> None:
+    def reset(
+        self, *, publish_if_allowed: Callable[[Callable[[], None]], bool] | None = None
+    ) -> None:
         """Warm up the solver at the measured pose and discard its filter history."""
         from g1_deploy.joint.kinematics import FIXED_PIVOT, rot6d_to_rpy
 
@@ -332,6 +425,7 @@ class G1Connection(Arm):
             raise RuntimeError("G1 IK returned a fallback during warmup.")
         self.height = float(FIXED_PIVOT[-1])
         with self._gate:
+            self._publish_if_allowed = publish_if_allowed
             self._published = False
             self._deadline = time.monotonic() + self.timeout
             self._gate.notify_all()
@@ -339,12 +433,7 @@ class G1Connection(Arm):
     def read_proprio(self) -> np.ndarray:
         """Pack the 35 model inputs in checkpoint order."""
         state = self._robot.live_observation()
-        return np.concatenate(
-            [
-                _vector(state[f"observation.state.{name}"], size, name)
-                for name, size in STATE_FIELDS.items()
-            ]
-        ).astype(np.float32)
+        return _pack_state({k: state[f"observation.state.{k}"] for k in STATE_FIELDS})
 
     def get_observation(self) -> Observation:
         """Read the arm state shared with the three camera views."""
@@ -353,15 +442,7 @@ class G1Connection(Arm):
     def get_state(self) -> Observation:
         """Return RGB views and a fresh FK observation."""
         images = self._camera.read(timeout=self.camera_max_age)
-        obs = {"proprio": self.read_proprio()}
-        for key, source in CAMERAS.items():
-            image = images[source]
-            if image.shape != IMAGE_SHAPE or image.dtype != np.uint8:
-                raise ValueError(
-                    f"Expected {source} uint8 {IMAGE_SHAPE}, got {image.dtype} {image.shape}."
-                )
-            obs[key] = np.ascontiguousarray(image[..., ::-1])
-        return obs
+        return _snapshot(images, self.read_proprio())
 
     def send_action(
         self, action: Action, *, wait_for_tick: Callable[[], bool] | None = None
@@ -385,8 +466,16 @@ class G1Connection(Arm):
                 self._check_running()
                 if not self.dry_run:
                     self._robot.arm_state_observation()
-                    self._published = True
-                    self._robot.publish_action(solved)
+
+                    def write() -> None:
+                        self._published = True
+                        self._robot.publish_action(solved)
+
+                    if self._publish_if_allowed is None:
+                        write()
+                    elif not self._publish_if_allowed(write):
+                        self.stop()
+                        return {}
                 self.height = float(solved["action.pivot"][-1])
                 self._deadline = time.monotonic() + self.timeout
             return solved

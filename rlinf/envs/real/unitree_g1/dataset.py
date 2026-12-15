@@ -38,7 +38,7 @@ from rlinf.robotics.parts.arms.unitree_g1 import (
 from rlinf.scheduler import WorkerInfo
 
 from .action_codec import decode_action
-from .joint import CONTROL_HZ, G1PolicyEnv, Observation
+from .joint import CONTROL_HZ, G1PolicyEnv, Observation, _signals
 
 if TYPE_CHECKING:
     from rlinf.envs.visualization import Dashboard
@@ -59,41 +59,6 @@ def _policy_observation(sample: dict[str, np.ndarray]) -> Observation:
         resized = cv2.resize(bgr, IMAGE_SHAPE[1::-1], interpolation=cv2.INTER_LINEAR)
         frames[name] = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
     return {"state": {"proprio": np.concatenate(fields)}, "frames": frames}
-
-
-def _signals(source: str, fields: Mapping[str, np.ndarray]) -> dict[str, float]:
-    """Align measured and commanded end-effector poses in XYZ and roll/pitch/yaw."""
-    from scipy.spatial.transform import Rotation
-
-    values = {}
-    for key, raw in fields.items():
-        if source != "command" and not key.startswith("observation.state."):
-            continue
-        name = key.removeprefix("observation.state.").removeprefix("action.")
-        data = np.asarray(raw).reshape(-1)
-        if name in ("left_ee_6d", "right_ee_6d"):
-            if source == "command":
-                # IK also returns the original RPY command, including its angle wrapping.
-                continue
-            first, second = data[3:].astype(np.float64).reshape(2, 3)
-            first /= max(np.linalg.norm(first), 1e-12)
-            second -= first * np.dot(first, second)
-            second /= max(np.linalg.norm(second), 1e-12)
-            matrix = np.column_stack((first, second, np.cross(first, second)))
-            data = np.concatenate(
-                (data[:3], Rotation.from_matrix(matrix).as_euler("xyz"))
-            )
-            name = name.removesuffix("_6d") + "_rpy"
-        if name in ("left_ee_rpy", "right_ee_rpy"):
-            side = name.split("_")[0]
-            for axis, v in zip(
-                ("x", "y", "z", "roll", "pitch", "yaw"), data, strict=True
-            ):
-                values[f"{source}.ee.{side}.{axis}"] = float(v)
-        else:
-            for i, v in enumerate(data):
-                values[f"{source}.{name}.{i}"] = float(v)
-    return values
 
 
 class G1DatasetJointEnv(G1PolicyEnv):
@@ -203,23 +168,8 @@ class G1DatasetJointEnv(G1PolicyEnv):
             hz=CONTROL_HZ,
             server="RLinf Rollout",
             trace_path=str(self.output_dir / "trace.npz"),
-            camera_labels={
-                "head_stereo_left": "头部 · 左",
-                "wrist_left": "左腕",
-                "wrist_right": "右腕",
-            },
-            default_signal="ee.left",
-            signal_labels={
-                "ee.left": "左手末端",
-                "ee.right": "右手末端",
-                "left_arm": "左臂关节",
-                "right_arm": "右臂关节",
-                "lower_body": "下肢与腰部",
-                "left_gripper": "左夹爪",
-                "right_gripper": "右夹爪",
-                "pivot": "底盘指令",
-            },
         )
+        self._label_dashboard(ui)
         self._publish(ui, {}, {}, 0.0, executed=False)
 
     def _publish(

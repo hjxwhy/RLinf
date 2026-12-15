@@ -201,6 +201,7 @@ jobs:
             embodied_realworld: &embodied_realworld
               - 'rlinf/robotics/**'
               - 'rlinf/envs/real/**'
+              - 'rlinf/envs/visualization/**'
               - 'tests/robot_mocks/**'
               - 'rlinf/workers/actor/async_fsdp_dagger_policy_worker.py'
               - 'rlinf/workers/actor/async_fsdp_sac_policy_worker.py'

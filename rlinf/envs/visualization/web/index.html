@@ -21,13 +21,29 @@
       <div class="eyebrow">执行控制</div>
       <h2 id="runTitle">等待连接</h2>
       <p id="message" class="muted"></p>
+      <section id="instructionEditor" hidden>
+        <label for="instruction">任务指令</label>
+        <textarea id="instruction" rows="2" maxlength="512" spellcheck="false"></textarea>
+        <div class="section-heading">
+          <span class="small" id="instructionHint" role="status"></span>
+          <button type="button" id="applyInstruction" disabled>应用指令</button>
+        </div>
+      </section>
+      <section id="execution" class="execution" hidden>
+        <div class="section-heading">
+          <strong>真机动作</strong><span id="executionState">仅预览</span>
+        </div>
+        <button type="button" id="enable" class="danger" disabled>开启真机下发…</button>
+        <button type="button" id="disable" hidden>关闭下发，保留预览</button>
+        <p class="small" id="executionHint">先开始推理，检查预测动作后再授权。</p>
+      </section>
       <button class="primary" data-command="start" disabled>开始执行</button>
       <div class="button-row">
         <button data-command="pause" disabled>暂停</button>
         <button data-command="stop" class="danger" disabled>停止本次执行</button>
       </div>
       <div class="metrics">
-        <div><span>执行帧数</span><strong id="steps">0</strong></div>
+        <div><span id="stepLabel">执行帧数</span><strong id="steps">0</strong></div>
         <div><span>推理次数</span><strong id="inferences">0</strong></div>
       </div>
       <progress id="progress" value="0" max="1"></progress>
@@ -48,6 +64,17 @@
       <p id="recordPath" class="path small"></p>
     </section>
   </aside>
+  <dialog id="confirmation" aria-labelledby="confirmTitle">
+    <h2 id="confirmTitle">确认允许真机运动？</h2>
+    <p id="movement"></p>
+    <p id="confirmTask"></p>
+    <p>确认后会丢弃旧预测，使用新观测重新推理并下发动作。网页暂停不能替代物理急停。</p>
+    <label><input type="checkbox" id="checkedRobot"> 我已在现场确认运控模式、周围净空和急停可用</label>
+    <div class="button-row">
+      <button type="button" id="cancel" autofocus>保持预览</button>
+      <button type="button" id="confirm" disabled>确认下发</button>
+    </div>
+  </dialog>
   <div class="workspace">
     <section class="panel" id="preview" hidden>
       <div class="section-heading">
@@ -68,7 +95,7 @@
         </select></label>
       </div>
       <div class="legend">
-        <label class="command"><input type="checkbox" value="command" checked>下发动作</label>
+        <label class="command"><input type="checkbox" value="command" checked><span id="commandLabel">下发动作</span></label>
         <label class="live"><input type="checkbox" value="live" checked>机器人实测</label>
         <label class="input"><input type="checkbox" value="input" checked>模型输入状态</label>
         <label class="freeze"><input id="freeze" type="checkbox">冻结图表</label>

@@ -12,6 +12,8 @@ Join a dedicated robot PC to the Ray cluster configured on the GPU head.
 
 Use a unique positive rank from the head's hardware config. Run this in
 the robot environment instead of ray start. Keep the process running.
+G1 starts in preview. Open http://127.0.0.1:8765 on this PC to authorize
+execution. A server launched with --observe-only stays read-only.
 HELP
 }
 
@@ -43,6 +45,7 @@ if [[ ! "$head" =~ ^[^:]+:[0-9]+$ || ! "$rank" =~ ^0*[1-9][0-9]*$ ]]; then
     exit 2
 fi
 export RLINF_NODE_RANK=$((10#$rank))
+export RLINF_G1_LOCAL_DASHBOARD=1
 unset RAY_ADDRESS
 echo "Joining $head as RLinf node $RLINF_NODE_RANK"
 exec python -m ray.scripts.scripts start --address="$head" --block --num-gpus=0 "${args[@]}" "$@"

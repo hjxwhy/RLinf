@@ -28,6 +28,7 @@ class G1Bench:
     def __init__(self) -> None:
         self.inputs = []
         self.sent = []
+        self.readers = {}
         self.closed = []
         self.stopped = threading.Event()
         self.failure = None
@@ -47,6 +48,15 @@ class G1Bench:
         return {
             mod.__name__: mod
             for mod in (
+                module("unitree_sdk2py"),
+                module("unitree_sdk2py.core"),
+                module(
+                    "unitree_sdk2py.core.channel",
+                    ChannelFactoryInitialize=lambda domain, net: None,
+                    ChannelSubscriber=self.subscribe,
+                ),
+                module("unitree_sdk2py.idl.unitree_hg.msg.dds_", LowState_=object),
+                module("unitree_sdk2py.idl.unitree_go.msg.dds_", MotorStates_=object),
                 module("g1_deploy"),
                 module("g1_deploy.joint"),
                 module("g1_deploy.smpl"),
@@ -54,6 +64,9 @@ class G1Bench:
                 module("g1_deploy.joint.ik", WBC_IK=self),
                 module(
                     "g1_deploy.joint.kinematics",
+                    xyzrpy_to_xyz6d=lambda pose: np.array(
+                        [*pose[:3], 1, 0, 0, 0, 1, 0]
+                    ),
                     xyzrpy_action_to_all_actions=self.solve,
                     rot6d_to_rpy=lambda r: np.zeros(3),
                     FIXED_PIVOT=np.array([0, 0, 0, 0, 0.15, 0, 0.74]),
@@ -61,6 +74,28 @@ class G1Bench:
                 module("g1_deploy.smpl.robot", ImageStream=self.camera),
             )
         }
+
+    def subscribe(self, topic, dtype):
+        def init(callback, depth):
+            self.readers[topic] = callback
+            self.emit(0)
+
+        return SimpleNamespace(Init=init, Close=lambda: self.readers.pop(topic))
+
+    def emit(self, offset):
+        for topic, callback in self.readers.items():
+            if topic == "rt/lowstate":
+                callback(
+                    SimpleNamespace(
+                        motor_state=[SimpleNamespace(q=i + offset) for i in range(29)]
+                    )
+                )
+            else:
+                q = 1.5 if "/left/" in topic else 2.5
+                callback(SimpleNamespace(states=[SimpleNamespace(q=q)]))
+
+    def solve_fk_base(self, arms, lower):
+        return arms[:6], arms[7:13]
 
     def open(self, **options):
         self.options = options

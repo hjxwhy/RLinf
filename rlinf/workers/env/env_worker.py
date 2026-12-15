@@ -1569,6 +1569,10 @@ class EnvWorker(Worker):
         )
         try:
             self.init_worker()
+            for env in self.eval_env_list:
+                bind = get_env_attr(env, "bind_session_probe")
+                if bind is not None:
+                    bind(self._eval_client.probe)
             return await self.evaluate(input_channel, rollout_channel)
         finally:
             try:
@@ -1857,6 +1861,10 @@ class EnvWorker(Worker):
                             self.eval_num_envs_per_stage, dtype=torch.bool
                         )
                         extracted_obs, infos = env.reset()
+                        if self._eval_client is not None and np.any(
+                            infos.get("operator_truncated", False)
+                        ):
+                            return {}
                     env_output = EnvOutput(
                         obs=extracted_obs,
                         final_obs=(

@@ -5,9 +5,153 @@ const colors = {command: '#2563eb', live: '#0c8a73', input: '#c37b16'};
 const buttons = document.querySelectorAll('[data-command]');
 const groups = new Map();
 const cameras = new Map();
-let frames = [], cursor = 0, runId, lastPreview = 0, busy = false;
+let frames = [], cursor = 0, runId, lastPreview = 0, busy = false, exiting = false;
+let challenge = '', lease = '', heartbeatPending = false, dialogTimer;
+let lastStatus, saving = false, instructionError = '';
+
+function showInstruction(s) {
+  const input = $('instruction');
+  const editable = s.instruction_revision != null;
+  $('instructionEditor').hidden = !editable;
+  if (!editable) return false;
+  const locked = s.execution && s.execution !== 'preview';
+  if (locked) input.value = s.instruction;
+  const dirty = input.value.trim() !== s.instruction;
+  const previewed = s.preview_revision === s.instruction_revision;
+  input.disabled = saving || locked || s.phase === 'completed';
+  $('applyInstruction').disabled = input.disabled || !dirty || !input.value.trim();
+  $('instructionHint').textContent = instructionError || (
+    locked ? '关闭下发后可编辑' :
+    saving ? '正在应用…' :
+    dirty ? (input.value.trim() ? '修改尚未应用' : '请输入任务指令') :
+    previewed ? '已收到本指令的预测' :
+    s.phase === 'running' ? '等待新预测…' : '下次推理使用');
+  return dirty || saving;
+}
+
+$('instruction').oninput = () => {
+  instructionError = '';
+  if (lastStatus) showStatus(lastStatus);
+};
+$('applyInstruction').onclick = async () => {
+  const id = runId, revision = lastStatus.instruction_revision;
+  const instruction = $('instruction').value.trim();
+  saving = true;
+  instructionError = '';
+  showStatus(lastStatus);
+  try {
+    await request('/api/instruction', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({command: 'apply', run_id: id, revision, instruction})
+    });
+    if (id === runId) clearDialog();
+  } catch {
+    if (id === runId) instructionError = '未应用，请检查状态后重试';
+  } finally {
+    saving = false;
+  }
+};
+
+async function executionCommand(command, key = '') {
+  return request('/api/execution', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({run_id: runId, command, key, revision: lastStatus.instruction_revision}),
+    keepalive: command === 'disable'
+  });
+}
+
+function clearDialog() {
+  clearTimeout(dialogTimer);
+  challenge = '';
+  $('checkedRobot').checked = false;
+  $('confirm').disabled = true;
+  $('confirmation').close();
+}
+
+function releaseExecution() {
+  lease = '';
+  clearDialog();
+  executionCommand('disable').catch(() => {
+    $('executionHint').textContent = '未收到关闭确认，请检查机器人状态。';
+  });
+}
+
+function showExecution(s) {
+  const mode = s.execution;
+  $('execution').hidden = !mode;
+  if (!mode) return;
+  const preview = mode === 'preview';
+  $('execution').dataset.mode = mode;
+  $('confirmTask').textContent = '当前指令 · ' + s.instruction;
+  $('movement').textContent = s.pivot_enabled
+    ? '将控制双臂、夹爪和底盘，机器人可能移动。'
+    : '将控制双臂及夹爪，机器人可能运动。';
+  $('executionState').textContent = {preview:'仅预览', pending:'已确认 · 等待新预测', active:'正在下发'}[mode];
+  $('executionHint').textContent = preview
+    ? '请先检查预测动作和任务指令。只有本机确认后才会下发。'
+    : '请保持本页可见。暂停或失联后，需重新确认。';
+  $('enable').hidden = !preview;
+  $('disable').hidden = preview;
+  $('enable').disabled = busy || s.phase !== 'running' || !s.inferences ||
+    s.instruction_revision !== s.preview_revision;
+  if (s.phase !== 'running' || !preview) clearDialog();
+}
+
+$('enable').onclick = async () => {
+  const id = runId;
+  try {
+    const result = await executionCommand('prepare');
+    if (id !== runId || document.hidden) return;
+    clearDialog();
+    challenge = result.challenge;
+    $('checkedRobot').checked = false;
+    $('confirm').disabled = true;
+    $('confirmation').showModal();
+    dialogTimer = setTimeout(clearDialog, 15000);
+  } catch {
+    $('executionHint').textContent = '当前不能授权，请检查推理状态。';
+  }
+};
+$('checkedRobot').onchange = () => { $('confirm').disabled = !$('checkedRobot').checked; };
+$('cancel').onclick = clearDialog;
+$('confirmation').oncancel = clearDialog;
+$('confirm').onclick = async () => {
+  if (!challenge || !$('checkedRobot').checked || document.hidden) return;
+  const key = challenge, id = runId;
+  clearDialog();
+  try {
+    const result = await executionCommand('confirm', key);
+    if (id !== runId) return;
+    if (document.hidden) return releaseExecution();
+    lease = result.token;
+    $('enable').hidden = true;
+    $('disable').hidden = false;
+  } catch {
+    releaseExecution();
+  }
+};
+$('disable').onclick = releaseExecution;
+function leavePage() {
+  if (lease || challenge) releaseExecution();
+}
+window.addEventListener('pagehide', leavePage);
+document.addEventListener('visibilitychange', () => { if (document.hidden) leavePage(); });
+setInterval(async () => {
+  if (!lease || heartbeatPending || document.hidden) return;
+  const key = lease;
+  heartbeatPending = true;
+  try {
+    await executionCommand('heartbeat', key);
+  } catch {
+    if (key === lease) lease = '';
+  } finally {
+    heartbeatPending = false;
+  }
+}, 200);
 
 function resetView(id) {
+  clearDialog();
+  lease = '';
   runId = id;
   frames = [];
   cursor = lastPreview = 0;
@@ -19,18 +163,43 @@ function resetView(id) {
 }
 
 function showStatus(s) {
-  if (s.run_id !== runId) resetView(s.run_id);
+  if (s.run_id !== runId) {
+    resetView(s.run_id);
+    lastStatus = null;
+  }
+  if (lastStatus?.instruction_revision !== s.instruction_revision) {
+    clearDialog();
+    $('instruction').value = s.instruction || '';
+    instructionError = '';
+  }
+  lastStatus = s;
+  showExecution(s);
+  const dirty = showInstruction(s);
+  if (dirty) $('enable').disabled = true;
   document.title = $('title').textContent = s.title || 'RLinf 评测控制台';
   $('mode').textContent = ['RLinf', s.mode_label].filter(Boolean).join(' · ');
-  $('phase').textContent = $('runTitle').textContent = s.phase_label || s.phase;
+  $('phase').textContent = $('runTitle').textContent =
+    s.prediction_only && s.phase === 'running' ? '正在推理' : s.phase_label || s.phase;
   $('dot').className = 'dot ' + s.phase;
   $('fsm').hidden = s.fsm == null;
   $('fsm').textContent = 'FSM ' + s.fsm;
   $('message').textContent = s.message || '';
+  const verb = s.prediction_only || s.execution ? '推理' : '执行';
+  if (s.prediction_only && s.phase === 'ready') $('message').textContent = '点击开始推理，仅在本机预览预测动作。';
+  if (s.prediction_only && s.phase === 'running') $('message').textContent = '正在预览模型预测，未向机器人发送控制指令。';
+  if (s.execution && s.phase === 'paused') {
+    $('message').textContent = '已暂停并撤销授权，继续后仅预览。';
+  }
+  $('stepLabel').textContent = s.prediction_only || s.execution ? '预测帧数' : '执行帧数';
+  $('commandLabel').textContent = s.prediction_only || s.execution ? '预测动作' : '下发动作';
+  document.querySelector('label.live').hidden = Boolean(s.prediction_only || s.execution);
   for (const button of buttons) {
     button.disabled = busy || !s.commands.includes(button.dataset.command);
     if (button.dataset.command === 'start') {
-      button.textContent = s.phase === 'paused' ? '继续执行' : '开始执行';
+      if (dirty) button.disabled = true;
+      button.textContent = (s.phase === 'paused' ? '继续' : '开始') + verb;
+    } else if (button.dataset.command === 'stop') {
+      button.textContent = '停止本次' + verb;
     }
   }
   for (const key of ['steps', 'inferences', 'source', 'server']) $(key).textContent = s[key] ?? '—';
@@ -40,8 +209,8 @@ function showStatus(s) {
   $('progress').value = s.steps;
   $('progressLabel').textContent = s.total_steps
     ? s.steps + ' / ' + s.total_steps + ' 帧 · ' + (100 * s.steps / s.total_steps).toFixed(1) + '%'
-    : '已执行 ' + s.steps + ' 帧';
-  $('imageNote').textContent = s.phase === 'running' ? '执行中的输入图像' : '预览';
+    : '已' + verb + ' ' + s.steps + ' 帧';
+  $('imageNote').textContent = s.phase === 'running' ? verb + '中的输入图像' : '预览';
   $('exports').hidden = !s.exports;
   $('recordPath').textContent = s.trace_path || '';
   document.querySelectorAll('.downloads a').forEach(a => a.classList.toggle('disabled', !s.steps));
@@ -166,16 +335,25 @@ async function poll() {
     const initial = groups.size === 0;
     for (const frame of data.frames) {
       addSignals(frame.values, status.signal_labels);
-      if (frame.executed) frames.push(frame);
+      if (frame.executed || status.prediction_only || status.execution) frames.push(frame);
     }
     if (initial && groups.has(status.default_signal)) $('group').value = status.default_signal;
     frames = frames.slice(-1800);
     showCameras(data.cameras, status.camera_labels);
     if (!$('freeze').checked && data.frames.length) draw();
   } catch {
-    $('phase').textContent = '连接中断';
-    $('dot').className = 'dot error';
+    leavePage();
+    $('instruction').disabled = true;
+    $('applyInstruction').disabled = true;
+    $('enable').disabled = true;
+    $('phase').textContent = exiting ? '已退出' : '连接中断';
+    $('dot').className = exiting ? 'dot' : 'dot error';
     buttons.forEach(b => b.disabled = true);
+    if (exiting) {
+      $('runTitle').textContent = '已退出';
+      $('message').textContent = '本机评测已结束，可以关闭此页面。';
+      return;
+    }
   }
   setTimeout(poll, 300);
 }
@@ -190,6 +368,7 @@ for (const button of buttons) {
         method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({command: button.dataset.command})
       });
+      exiting = button.dataset.command === 'exit';
     } catch (error) {
       $('message').textContent = error.message;
     } finally {

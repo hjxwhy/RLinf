@@ -11,6 +11,7 @@ Run one G1 evaluation on a GPU head with preconfigured robot nodes.
   --config FILE      Use a full evaluation YAML with custom hardware and ranks
                      instead of generating the standard layout
   --dataset-dir DIR  Replay this dataset on each robot PC using the dataset YAML
+  --observe-only     Lock the G1 dashboard to preview with no command publishers
   --rtc              Enable RTC replanning
   --base-vlm DIR     Local Qwen model directory
   --unnorm-key KEY   StarVLA normalization key (default 410_g1_without_ir_rec)
@@ -18,6 +19,8 @@ Run one G1 evaluation on a GPU head with preconfigured robot nodes.
 RAY_ADDRESS and CKPT supply defaults. The driver waits for cluster.num_nodes
 and exits after evaluation. Ray remains running. With a custom YAML, set
 runner.eval_node_ranks to the global ranks allowed to rejoin during the run.
+Standard G1 nodes started by join_robot.sh open in preview mode. Use
+http://127.0.0.1:8765 on each robot PC to start, pause or authorize commands.
 
   ./start_rollout_server.sh --start-head --head "$HEAD" --checkpoint "$CKPT" --robots 2 --rtc
   ./join_robot.sh --head "$HEAD" --node-rank 1
@@ -35,6 +38,7 @@ robots=""
 dataset=""
 start=false
 rtc=false
+observe=false
 while (($#)); do
     case "$1" in
         --head) head="${2:?Missing IP:PORT}"; shift 2 ;;
@@ -51,6 +55,7 @@ while (($#)); do
         --config) config="$(realpath -e "${2:?Missing evaluation YAML}")"; shift 2 ;;
         --dataset-dir) dataset="${2:?Missing dataset directory on robot PC}"; shift 2 ;;
         --rtc) rtc=true; shift ;;
+        --observe-only) observe=true; shift ;;
         -h|--help) usage; exit 0 ;;
         --) shift; break ;;
         *) echo "Unknown option $1" >&2; usage >&2; exit 2 ;;
@@ -61,6 +66,16 @@ if [[ ! "$head" =~ ^[^:]+:[0-9]+$ || ! -f "$checkpoint" ]]; then
     exit 2
 fi
 args=(runner.enable_decoupled_mode=true)
+preview=()
+if "$observe"; then
+    if [[ -n "$dataset" || -n "$config" ]]; then
+        echo "--observe-only requires the standard live G1 configuration." >&2
+        exit 2
+    fi
+    preview=(env.eval.override_cfg.observe_only=true env.eval.override_cfg.dry_run=true
+             env.eval.data_collection.enabled=false)
+    args+=(env.eval.max_steps_per_rollout_epoch=108000 env.eval.max_episode_steps=null)
+fi
 if [[ -n "$config" ]]; then
     if [[ -n "$robots" || ! -f "$config" || "$config" != *.yaml ]]; then
         echo "Use a full evaluation .yaml with --config and omit --robots." >&2
@@ -121,4 +136,4 @@ if [[ -n "$vlm" ]]; then
     args+=("++rollout.model.base_vlm=$(realpath -e "$vlm")")
 fi
 exec python "$repo/evaluations/eval_embodied_agent.py" \
-    --config-path "$(dirname "$config")" --config-name "$(basename "$config" .yaml)" "${args[@]}" "$@"
+    --config-path "$(dirname "$config")" --config-name "$(basename "$config" .yaml)" "${args[@]}" "$@" "${preview[@]}"
