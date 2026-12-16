@@ -8426,6 +8426,65 @@ def test_g1_exit_before_start_does_not_request_inference(monkeypatch, rtc, sessi
             env.request_stop()
 
 
+def test_g1_two_machine_launchers(tmp_path):
+    """Check the Ray and evaluation arguments without starting either service."""
+    launchers = _ROOT / "evaluations/realworld/g1"
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    python = binary / "python"
+    python.write_text(
+        "#!/bin/bash\n"
+        'echo "rank=$RLINF_NODE_RANK token=$RAY_AUTH_TOKEN_PATH"\n'
+        'echo "dashboard=${RLINF_G1_LOCAL_DASHBOARD:-0}"\n'
+        'printf "%s\\n" "$@"\n'
+    )
+    ip = binary / "ip"
+    ip.write_text("#!/bin/bash\necho '2: wlan0 inet 192.0.2.2/24'\n")
+    python.chmod(0o700)
+    ip.chmod(0o700)
+    (tmp_path / "token").write_text("test")
+    checkpoint = tmp_path / "model.safetensors"
+    checkpoint.touch()
+    env = {
+        "PATH": f"{binary}:{os.environ['PATH']}",
+        "HOME": str(tmp_path),
+        "G1_RUNTIME_DIR": str(tmp_path),
+        "G1_GPU_VENV": str(tmp_path),
+        "G1_ROBOT_VENV": str(tmp_path),
+        "G1_CHECKPOINT": str(checkpoint),
+        "G1_BASE_VLM": str(tmp_path),
+        "G1_HEAD_IP": "192.0.2.1",
+        "G1_HEAD_PORT": "6379",
+        "G1_ROBOT_IP": "192.0.2.2",
+    }
+
+    def launch(script, *args):
+        return subprocess.check_output(
+            ["bash", launchers / script, *args], cwd=tmp_path, env=env, text=True
+        ).splitlines()
+
+    head = launch("gpu.sh", "--head-only")
+    assert f"rank=0 token={tmp_path}/token" in head
+    assert {"--head", "--block", "--node-ip-address=192.0.2.1", "--port=6379"} <= set(
+        head
+    )
+    robot = launch("join.sh")
+    assert f"rank=1 token={tmp_path}/token" in robot
+    assert {
+        "dashboard=1",
+        "--address=192.0.2.1:6379",
+        "--node-ip-address=192.0.2.2",
+    } <= set(robot)
+    rtc = launch("gpu.sh", "--rtc", "--observe-only")
+    assert "++runner.rtc.enabled=true" in rtc
+    assert "env.eval.override_cfg.observe_only=true" in rtc
+    assert f"rollout.model.model_path={checkpoint}" in rtc
+    assert "++runner.rtc.enabled=true" not in launch("gpu.sh")
+    env["G1_ROBOT_IP"] = "192.0.2.3"
+    with pytest.raises(subprocess.CalledProcessError):
+        launch("join.sh")
+
+
 def test_g1_dashboard_cli_controls_only_the_selected_robot(monkeypatch):
     from rlinf.envs.real import RealWorldEnv
 
