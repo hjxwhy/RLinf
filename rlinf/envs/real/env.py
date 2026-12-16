@@ -29,7 +29,7 @@ from omegaconf import DictConfig, OmegaConf
 from torch import Tensor
 
 from rlinf.envs.real.venv import NoAutoResetSyncVectorEnv
-from rlinf.envs.utils import to_tensor
+from rlinf.envs.utils import get_env_attr, to_tensor
 from rlinf.robotics.discovery import RobotInfo
 from rlinf.scheduler import WorkerInfo
 
@@ -145,6 +145,7 @@ class RealWorldEnv(gym.Env):
             for env_idx in range(self.num_envs)
         ]
         self.env = NoAutoResetSyncVectorEnv(env_fns)
+        self._next_policy_task = get_env_attr(self.env.envs[0], "next_policy_task")
         self._refresh_tasks()
 
     def _refresh_tasks(self) -> None:
@@ -152,6 +153,12 @@ class RealWorldEnv(gym.Env):
         self.task_descriptions = list(
             self.env.call("get_wrapper_attr", "task_description")
         )
+
+    def policy_observation(self, obs: Observation) -> Observation:
+        """Apply pending task edits only to the input for a new prediction."""
+        if self._next_policy_task is None:
+            return obs
+        return {**obs, "task_descriptions": [self._next_policy_task()]}
 
     @property
     def supports_cooperative_stop(self) -> bool:
@@ -182,9 +189,11 @@ class RealWorldEnv(gym.Env):
     def request_stop(self) -> None:
         """Request cooperative interruption before closing robot resources."""
         for env in self.env.envs:
-            request_stop = getattr(env.unwrapped, "request_stop", None)
-            if request_stop is not None:
-                request_stop()
+            try:
+                stop = env.get_wrapper_attr("request_stop")
+            except AttributeError:
+                continue
+            stop()
 
     def close(self) -> None:
         """Close the vector env and its physical robot/camera resources."""
@@ -296,7 +305,9 @@ class RealWorldEnv(gym.Env):
         episode_info["success_once"] = self.success_once.copy()
         episode_info["return"] = self.returns.copy()
         episode_info["episode_len"] = self.elapsed_steps.copy()
-        episode_info["reward"] = episode_info["return"] / episode_info["episode_len"]
+        episode_info["reward"] = episode_info["return"] / np.maximum(
+            episode_info["episode_len"], 1
+        )
         episode_info["intervened_once"] = self.intervened_once
         episode_info["intervened_steps"] = self.intervened_steps
         episode_info["success_no_intervened"] = self.success_once.copy() & (
@@ -378,10 +389,13 @@ class RealWorldEnv(gym.Env):
         if isinstance(actions, torch.Tensor):
             actions = actions.detach().cpu().numpy()
 
-        self._elapsed_steps += 1
         raw_obs, _reward, terminations, truncations, infos = self.env.step(actions)
+        if "action_task" in infos:
+            self.task_descriptions = list(infos["action_task"])
         if "restart_policy" in infos and np.any(infos["restart_policy"]):
             self._refresh_tasks()
+        elif not np.any(infos.get("operator_truncated", False)):
+            self._elapsed_steps += 1
         # A null limit delegates episode boundaries to an external wrapper.
         if self.cfg.max_episode_steps is None:
             timeout_truncations = np.zeros_like(truncations, dtype=bool)
@@ -389,7 +403,7 @@ class RealWorldEnv(gym.Env):
             timeout_truncations = self.elapsed_steps >= self.cfg.max_episode_steps
         if not self.manual_episode_control_only:
             truncations = timeout_truncations
-        for reason in ("fault_truncated", "operator_truncated"):
+        for reason in ("fault_truncated", "operator_truncated", "budget_truncated"):
             if reason in infos:
                 truncations = np.logical_or(
                     truncations, np.asarray(infos[reason], dtype=bool)
@@ -523,6 +537,8 @@ class RealWorldEnv(gym.Env):
             obs_list[-1], infos_list[-1] = self._handle_auto_reset(
                 past_dones.cpu().numpy(), obs_list[-1], infos_list[-1]
             )
+        elif not past_dones.any():
+            obs_list[-1] = self.policy_observation(obs_list[-1])
 
         if self.auto_reset or self.ignore_terminations:
             chunk_terminations = torch.zeros_like(raw_chunk_terminations)

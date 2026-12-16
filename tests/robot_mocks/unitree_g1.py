@@ -33,6 +33,8 @@ class G1Bench:
         self.stopped = threading.Event()
         self.failure = None
         self.fallback_count_waist = 0
+        self.fallback_count = 0
+        self.pose_inputs = []
         self.previous_fsm = 802
         self.fsm_history = [self.previous_fsm]
         self.loco = SimpleNamespace(_Call=self.read_mode)
@@ -161,19 +163,34 @@ class G1Bench:
     def reset(self, q):
         self.stopped.clear()
 
-    def solve_base_ik_adaptive_waist(self, left, right, lower, waist, q):
+    def solve_base_ik_adaptive_waist(self, left, right, lower, q):
         self.warmup_q = q
 
     def solve(self, targets, **measurements):
-        self.inputs.append((targets, measurements))
-        if self.failure == "ik":
-            self.fallback_count_waist += 1
+        pivot = np.array(
+            targets.get("action.pivot", [0, 0, 0, 0, 0.15, 0, 0.74]), dtype=float
+        )
+        pivot[3:6] = [0, 0.15, 0]
+        if measurements["fixed_waist"]:
+            self.pose_inputs.append(
+                (targets["action.left_ee_rpy"], targets["action.right_ee_rpy"])
+            )
+            if self.failure == "ik":
+                self.fallback_count += 1
+            arm = measurements["current_lr_arm_q"].copy()
+            torque = pivot[4]
+        else:
+            self.inputs.append((targets, measurements))
+            if self.failure == "ik":
+                self.fallback_count_waist += 1
+            arm = np.zeros(14)
+            torque = 0.0
         return {
-            "action.pivot": np.array([0, 0, 0, 0, 0.15, 0, 0.74]),
             **targets,
-            "action.left_arm": np.zeros(7),
-            "action.right_arm": np.zeros(7),
-            "action.tau": np.full(14, np.nan if self.failure == "tau" else 0),
+            "action.pivot": pivot,
+            "action.left_arm": arm[:7],
+            "action.right_arm": arm[7:],
+            "action.tau": np.full(14, np.nan if self.failure == "tau" else torque),
         }
 
     def publish_action(self, command):

@@ -17,6 +17,8 @@ import copy
 import inspect
 import time
 from collections import defaultdict
+from collections.abc import Iterator
+from itertools import repeat
 from typing import Any, Literal
 
 import numpy as np
@@ -51,7 +53,7 @@ from rlinf.utils.nested_dict_process import (
 )
 from rlinf.utils.obs_compression import compress_obs, is_compression_enabled
 from rlinf.utils.placement import EmbodiedComponentPlacement
-from rlinf.workers.rollout.hf.eval_session import EvalClient
+from rlinf.workers.rollout.hf.eval_session import EvalClient, EvalWork
 
 
 class EnvWorker(Worker):
@@ -1614,198 +1616,157 @@ class EnvWorker(Worker):
                     self._eval_future = None
         return result
 
+    def _eval_requests(self, until_done: bool) -> Iterator[tuple[int, bool]]:
+        """Yield the pipeline stage and whether this is its last scheduled request."""
+        if until_done:
+            # Interactive evaluation has one stage and the environment ends the episode.
+            return repeat((0, False))
+        return (
+            (stage, step == self.n_eval_chunk_steps - 1)
+            for step in range(self.n_eval_chunk_steps)
+            for stage in range(self.stage_num)
+        )
+
+    def _reset_eval_stage(self, stage_id: int) -> EnvOutput:
+        env = self.eval_env_list[stage_id]
+        env.is_start = True
+        self.eval_prev_done[stage_id] = torch.zeros(
+            self.eval_num_envs_per_stage, dtype=torch.bool
+        )
+        obs, infos = env.reset()
+        if not isinstance(infos, dict):
+            infos = {}
+        return EnvOutput(
+            obs=obs, final_obs=infos.get("final_observation"), env_infos=infos
+        )
+
+    def _eval_actions(self, payload: Any, stage_id: int) -> np.ndarray:
+        actions = self._consume_action_payload(payload, self.eval_env_list[stage_id])
+        if isinstance(actions, torch.Tensor):
+            return actions.detach().cpu().numpy()
+        return np.asarray(actions)
+
+    def _eval_results(
+        self, metrics: dict[str, list[torch.Tensor]]
+    ) -> dict[str, torch.Tensor]:
+        if self.eval_enable_offload:
+            for env in self.eval_env_list:
+                offload = get_env_attr(env, "offload")
+                if offload is not None:
+                    offload()
+        merged = {
+            key: torch.cat(values, dim=0).contiguous().cpu()
+            for key, values in metrics.items()
+        }
+        return {**merged, **self.eval_assignment.scoped(merged)}
+
     def _set_eval_budget(self, steps_per_epoch: int) -> None:
+        # Early-stop evaluation resets the episode and its counter every epoch.
+        budget = steps_per_epoch
+        if not self.eval_assignment.cfg.get("early_stop_on_done", False):
+            budget *= self.eval_rollout_epoch
         for env in self.eval_env_list:
             set_budget = get_env_attr(env, "set_eval_budget_steps")
             if callable(set_budget):
-                set_budget(self.eval_rollout_epoch * steps_per_epoch)
+                set_budget(budget)
+
+    def _submit_proxy_eval(
+        self, output: EnvOutput, stage_id: int, *, force_reset: bool = False
+    ) -> asyncio.Task:
+        obs = self._build_rollout_input_data(output.to_dict())["obs"]
+        if is_compression_enabled(self.obs_compression_cfg):
+            obs = compress_obs(obs, self.obs_compression_cfg)
+        reset: bool | list[bool] = force_reset
+        if not force_reset and output.dones is not None:
+            dones = torch.as_tensor(output.dones, dtype=torch.bool)
+            flags = dones.reshape(dones.shape[0], -1).any(dim=1).cpu().tolist()
+            reset = flags if any(flags) and not all(flags) else all(flags)
+        elif not force_reset:
+            reset = output.final_obs is not None
+        return asyncio.create_task(
+            self._session_proxy.embodied_eval(obs, stage_id=stage_id, reset=reset)
+        )
 
     async def _evaluate_with_proxy(self):
+        cfg = self.eval_assignment.cfg
+        early_stop = cfg.get("early_stop_on_done", False)
+        until_done = False
         eval_metrics = defaultdict(list)
-        early_stop_on_done = self.eval_assignment.cfg.get("early_stop_on_done", False)
         if self.eval_rollout_epoch > 0:
             self._set_eval_budget(
                 self.n_eval_chunk_steps * self.model_cfg.num_action_chunks
             )
-
-        def _submit_eval(
-            env_output: EnvOutput, stage_id: int, *, force_reset: bool = False
-        ) -> asyncio.Task:
-            env_batch = self._build_rollout_input_data(env_output.to_dict())
-            obs = env_batch["obs"]
-            if is_compression_enabled(self.obs_compression_cfg):
-                obs = compress_obs(obs, self.obs_compression_cfg)
-            if force_reset:
-                reset: bool | list[bool] = True
-            elif env_output.dones is not None:
-                dones_tensor = torch.as_tensor(env_output.dones, dtype=torch.bool)
-                per_env_done = (
-                    dones_tensor.any(dim=tuple(range(1, dones_tensor.ndim)))
-                    if dones_tensor.ndim > 1
-                    else dones_tensor
-                )
-                done_list = [bool(flag) for flag in per_env_done.cpu().tolist()]
-                if not any(done_list):
-                    reset = False
-                elif all(done_list):
-                    reset = True
-                else:
-                    reset = done_list
-            else:
-                reset = env_batch.get("final_obs") is not None
-            return asyncio.create_task(
-                self._session_proxy.embodied_eval(
-                    obs,
-                    stage_id=stage_id,
-                    reset=reset,
-                )
-            )
-
         cooperative = self.supports_cooperative_stop()
-        pending_eval: dict[int, asyncio.Task] = {}
-        self._active_proxy_eval_tasks = pending_eval
-        eval_stopped = False
+        pending: dict[int, asyncio.Task] = {}
+        self._active_proxy_eval_tasks = pending
         try:
-            for eval_rollout_epoch in range(self.eval_rollout_epoch):
+            for epoch in range(self.eval_rollout_epoch):
                 if self.should_stop:
-                    eval_stopped = True
-                    break
-                if (
-                    not self.eval_assignment.cfg.auto_reset
-                    or eval_rollout_epoch == 0
-                    or not pending_eval
-                ):
+                    return {}
+                if not pending:
                     for stage_id in range(self.stage_num):
-                        self.eval_env_list[stage_id].is_start = True
-                        self.eval_prev_done[stage_id] = torch.zeros(
-                            self.eval_num_envs_per_stage, dtype=torch.bool
-                        )
                         if cooperative:
-                            extracted_obs, infos = await asyncio.to_thread(
-                                self.eval_env_list[stage_id].reset
+                            output = await asyncio.to_thread(
+                                self._reset_eval_stage, stage_id
                             )
                         else:
-                            extracted_obs, infos = self.eval_env_list[stage_id].reset()
+                            output = self._reset_eval_stage(stage_id)
                         if self.should_stop:
-                            eval_stopped = True
-                            break
-                        env_output = EnvOutput(
-                            obs=extracted_obs,
-                            final_obs=(
-                                infos["final_observation"]
-                                if "final_observation" in infos
-                                else None
-                            ),
-                            env_infos=infos if isinstance(infos, dict) else None,
+                            return {}
+                        if np.any(output.env_infos.get("operator_truncated", False)):
+                            return self._eval_results(eval_metrics)
+                        until_done = early_stop and np.any(
+                            output.env_infos.get("eval_until_done", False)
                         )
-                        pending_eval[stage_id] = _submit_eval(
-                            env_output, stage_id, force_reset=True
+                        pending[stage_id] = self._submit_proxy_eval(
+                            output, stage_id, force_reset=True
                         )
-                if eval_stopped:
-                    break
 
-                eval_epoch_done = False
-                for eval_step in range(self.n_eval_chunk_steps):
-                    for stage_id in range(self.stage_num):
-                        if self.should_stop:
-                            eval_stopped = True
-                            break
-                        eval_rpc_task = pending_eval[stage_id]
-                        try:
-                            action_payload = await eval_rpc_task
-                        except asyncio.CancelledError:
-                            if not self.should_stop:
-                                raise
-                            eval_stopped = True
-                            break
-                        finally:
-                            pending_eval.pop(stage_id, None)
-                        if self.should_stop:
-                            eval_stopped = True
-                            break
-                        raw_chunk_actions = self._consume_action_payload(
-                            action_payload,
-                            self.eval_env_list[stage_id],
+                prefetch = cfg.auto_reset and epoch + 1 < self.eval_rollout_epoch
+                for stage_id, last in self._eval_requests(until_done):
+                    if self.should_stop:
+                        return {}
+                    payload = await pending[stage_id]
+                    del pending[stage_id]
+                    if self.should_stop:
+                        return {}
+                    actions = self._eval_actions(payload, stage_id)
+                    if cooperative:
+                        output, info = await asyncio.to_thread(
+                            self.env_evaluate_step, actions, stage_id
                         )
-                        if isinstance(raw_chunk_actions, torch.Tensor):
-                            raw_chunk_actions = raw_chunk_actions.detach().cpu().numpy()
-                        else:
-                            raw_chunk_actions = np.asarray(raw_chunk_actions)
-                        if cooperative:
-                            env_output, env_info = await asyncio.to_thread(
-                                self.env_evaluate_step, raw_chunk_actions, stage_id
-                            )
-                        else:
-                            env_output, env_info = self.env_evaluate_step(
-                                raw_chunk_actions, stage_id
-                            )
-                        if self.should_stop:
-                            eval_stopped = True
-                            break
-
-                        for key, value in env_info.items():
-                            eval_metrics[key].append(value)
-
-                        if (
-                            early_stop_on_done
-                            and env_output.dones is not None
-                            and env_output.dones.any()
-                            and eval_step < self.n_eval_chunk_steps - 1
-                        ):
-                            eval_epoch_done = True
-                            break
-
-                        if self.eval_assignment.cfg.auto_reset:
-                            if (
-                                eval_rollout_epoch == self.eval_rollout_epoch - 1
-                                and eval_step == self.n_eval_chunk_steps - 1
-                            ):
-                                continue
-                        else:
-                            if eval_step == self.n_eval_chunk_steps - 1:
-                                continue
-                        pending_eval[stage_id] = _submit_eval(env_output, stage_id)
-
-                    if eval_epoch_done or eval_stopped:
+                    else:
+                        output, info = self.env_evaluate_step(actions, stage_id)
+                    if self.should_stop:
+                        return {}
+                    for key, value in info.items():
+                        eval_metrics[key].append(value)
+                    if early_stop and not last and output.dones.any():
+                        await self._cancel_eval_tasks(pending)
                         break
-
-                if eval_stopped:
-                    break
-
-                if eval_epoch_done and pending_eval:
-                    for task in pending_eval.values():
-                        if not task.done():
-                            task.cancel()
-                    await asyncio.gather(*pending_eval.values(), return_exceptions=True)
-                    pending_eval.clear()
-
+                    if not last or prefetch:
+                        restart = (output.env_infos or {}).get("restart_policy", False)
+                        pending[stage_id] = self._submit_proxy_eval(
+                            output, stage_id, force_reset=bool(np.any(restart))
+                        )
                 self.finish_rollout(mode="eval")
-        except KeyboardInterrupt:
+        except (asyncio.CancelledError, KeyboardInterrupt):
             if not self.should_stop:
                 raise
-            eval_stopped = True
+            return {}
         finally:
-            if pending_eval:
-                for task in pending_eval.values():
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*pending_eval.values(), return_exceptions=True)
-                pending_eval.clear()
-            if self._active_proxy_eval_tasks is pending_eval:
+            await self._cancel_eval_tasks(pending)
+            if self._active_proxy_eval_tasks is pending:
                 self._active_proxy_eval_tasks = {}
+        return self._eval_results(eval_metrics)
 
-        if eval_stopped:
-            result = {}
-        else:
-            for stage_id in range(self.stage_num):
-                if self.eval_enable_offload:
-                    get_env_attr(self.eval_env_list[stage_id], "offload")()
-
-            for key, value in eval_metrics.items():
-                eval_metrics[key] = torch.cat(value, dim=0).contiguous().cpu()
-
-            result = {**eval_metrics, **self.eval_assignment.scoped(eval_metrics)}
-        return result
+    @staticmethod
+    async def _cancel_eval_tasks(pending: dict[int, asyncio.Task]) -> None:
+        if pending:
+            for task in pending.values():
+                task.cancel()
+            await asyncio.gather(*pending.values(), return_exceptions=True)
+            pending.clear()
 
     def _evaluate_stoppable(self, input_channel: Channel, rollout_channel: Channel):
         try:
@@ -1815,151 +1776,143 @@ class EnvWorker(Worker):
                 raise
             return {}
 
+    def _send_eval(
+        self,
+        channel: Channel,
+        output: EnvOutput,
+        stage_id: int,
+        *,
+        until_done: bool = False,
+        epoch_done: bool = False,
+    ) -> EvalWork | None:
+        """Submit a session request or send an observation or end marker over a channel."""
+        if epoch_done and self._eval_client is not None:
+            return None
+        batch = self._build_rollout_input_data(output.to_dict())
+        if self._eval_client is not None:
+            return self._eval_client.submit(
+                compress_obs(batch, self.obs_compression_cfg)
+            )
+        if until_done:
+            batch["eval_until_done"] = True
+        if epoch_done:
+            batch["eval_epoch_done"] = True
+        self.send_to(
+            group_name=self.cfg.rollout.group_name,
+            channel=channel,
+            data=batch,
+            split_fn=self._obs_split_fn,
+            mode="eval",
+            tag="rollout_results",
+            route_key=stage_id if not self.env_decoupled_mode else None,
+            decoupled_mode=self.env_decoupled_mode,
+        )
+        return None
+
+    def _receive_eval(
+        self,
+        channel: Channel,
+        stage_id: int,
+        pending: EvalWork | None,
+        cooperative: bool,
+    ) -> Any:
+        work = pending
+        if work is None:
+            work = self.recv_from(
+                group_name=self.cfg.rollout.group_name,
+                channel=channel,
+                tag="eval_rollout_results",
+                route_key=stage_id if not self.env_decoupled_mode else None,
+                batch_size=self.eval_batch_size,
+                merge_fn=self._merge_action_batches,
+                infer_batch_size_fn=self._infer_action_batch_size,
+                async_op=True,
+                decoupled_mode=self.env_decoupled_mode,
+            )
+        while cooperative and not work.done():
+            if self.should_stop:
+                return None
+            time.sleep(0.01)
+        if cooperative and self.should_stop:
+            return None
+        return work.wait()
+
     def _evaluate(
         self, input_channel: Channel, rollout_channel: Channel, cooperative=False
     ):
-        pending = None
-
-        def submit(batch: dict[str, Any], stage_id: int):
-            nonlocal pending
-            if self._eval_client is not None:
-                pending = self._eval_client.submit(
-                    compress_obs(batch, self.obs_compression_cfg)
-                )
-                return
-            self.send_to(
-                group_name=self.cfg.rollout.group_name,
-                channel=rollout_channel,
-                data=batch,
-                split_fn=self._obs_split_fn,
-                mode="eval",
-                tag="rollout_results",
-                route_key=stage_id if not self.env_decoupled_mode else None,
-                decoupled_mode=self.env_decoupled_mode,
-            )
-
+        cfg = self.eval_assignment.cfg
+        early_stop = cfg.get("early_stop_on_done", False)
         eval_metrics = defaultdict(list)
-        early_stop_on_done = self.eval_assignment.cfg.get("early_stop_on_done", False)
         if self.eval_rollout_epoch > 0:
             self._set_eval_budget(
                 self.n_eval_chunk_steps * self.model_cfg.num_action_chunks
             )
-        first_epoch = -1 if self.eval_assignment.cfg.get("warmup_policy", False) else 0
-        for eval_rollout_epoch in range(first_epoch, self.eval_rollout_epoch):
+        pending: dict[int, EvalWork | None] = {}
+        if cfg.get("warmup_policy", False):
             if cooperative and self.should_stop:
                 return {}
-            warming_up = eval_rollout_epoch < 0
-            if not self.eval_assignment.cfg.auto_reset or eval_rollout_epoch <= 0:
+            for stage_id, env in enumerate(self.eval_env_list):
+                obs = get_env_attr(env, "get_warmup_observation")()
+                pending[stage_id] = self._send_eval(
+                    rollout_channel, EnvOutput(obs=obs), stage_id
+                )
+            for stage_id in range(self.stage_num):
+                payload = self._receive_eval(
+                    input_channel, stage_id, pending.pop(stage_id), cooperative
+                )
+                if payload is None:
+                    return {}
+
+        until_done = False
+        for epoch in range(self.eval_rollout_epoch):
+            if cooperative and self.should_stop:
+                return {}
+            if not pending:
                 for stage_id in range(self.stage_num):
-                    env = self.eval_env_list[stage_id]
-                    if warming_up:
-                        extracted_obs = get_env_attr(env, "get_warmup_observation")()
-                        infos = {}
-                    else:
-                        env.is_start = True
-                        self.eval_prev_done[stage_id] = torch.zeros(
-                            self.eval_num_envs_per_stage, dtype=torch.bool
-                        )
-                        extracted_obs, infos = env.reset()
-                        if self._eval_client is not None and np.any(
-                            infos.get("operator_truncated", False)
-                        ):
-                            return {}
-                    env_output = EnvOutput(
-                        obs=extracted_obs,
-                        final_obs=(
-                            infos["final_observation"]
-                            if "final_observation" in infos
-                            else None
-                        ),
-                        env_infos=infos if isinstance(infos, dict) else None,
-                    )
-                    env_batch = env_output.to_dict()
-                    submit(self._build_rollout_input_data(env_batch), stage_id)
-
-            eval_epoch_done = False
-            for eval_step in range(1 if warming_up else self.n_eval_chunk_steps):
-                for stage_id in range(self.stage_num):
-                    action_work = (
-                        pending
-                        if pending is not None
-                        else self.recv_from(
-                            group_name=self.cfg.rollout.group_name,
-                            channel=input_channel,
-                            tag="eval_rollout_results",
-                            route_key=stage_id if not self.env_decoupled_mode else None,
-                            batch_size=self.eval_batch_size,
-                            merge_fn=self._merge_action_batches,
-                            infer_batch_size_fn=self._infer_action_batch_size,
-                            async_op=True,
-                            decoupled_mode=self.env_decoupled_mode,
-                        )
-                    )
-                    while (
-                        cooperative and not action_work.done() and not self.should_stop
-                    ):
-                        time.sleep(0.01)
-                    if cooperative and self.should_stop:
-                        return {}
-                    action_payload = action_work.wait()
-                    pending = None
-                    if warming_up:
-                        continue
-                    raw_chunk_actions = self._consume_action_payload(
-                        action_payload,
-                        self.eval_env_list[stage_id],
-                    )
-                    if isinstance(raw_chunk_actions, torch.Tensor):
-                        raw_chunk_actions = raw_chunk_actions.detach().cpu().numpy()
-                    else:
-                        raw_chunk_actions = np.asarray(raw_chunk_actions)
-                    env_output, env_info = self.env_evaluate_step(
-                        raw_chunk_actions, stage_id
-                    )
-
-                    for key, value in env_info.items():
-                        eval_metrics[key].append(value)
-
-                    if (
-                        early_stop_on_done
-                        and env_output.dones is not None
-                        and env_output.dones.any()
-                        and eval_step < self.n_eval_chunk_steps - 1
-                    ):
-                        if self._eval_client is None:
-                            env_batch = self._build_rollout_input_data(
-                                env_output.to_dict()
+                    output = self._reset_eval_stage(stage_id)
+                    if np.any(output.env_infos.get("operator_truncated", False)):
+                        # Channel rollouts expect an end marker for each remaining epoch.
+                        for _ in range(epoch, self.eval_rollout_epoch):
+                            self._send_eval(
+                                rollout_channel, output, stage_id, epoch_done=True
                             )
-                            env_batch["eval_epoch_done"] = True
-                            submit(env_batch, stage_id)
-                        eval_epoch_done = True
-                        break
+                        return self._eval_results(eval_metrics)
+                    until_done = (
+                        early_stop
+                        and np.any(output.env_infos.get("eval_until_done", False))
+                        and self.cfg.rollout.get("rollout_backend", "huggingface")
+                        == "huggingface"
+                    )
+                    pending[stage_id] = self._send_eval(
+                        rollout_channel, output, stage_id, until_done=until_done
+                    )
 
-                    if self.eval_assignment.cfg.auto_reset:
-                        if (
-                            eval_rollout_epoch == self.eval_rollout_epoch - 1
-                            and eval_step == self.n_eval_chunk_steps - 1
-                        ):
-                            continue
-                    else:
-                        if eval_step == self.n_eval_chunk_steps - 1:
-                            continue
-                    env_batch = env_output.to_dict()
-                    submit(self._build_rollout_input_data(env_batch), stage_id)
-
-                if eval_epoch_done:
+            prefetch = cfg.auto_reset and epoch + 1 < self.eval_rollout_epoch
+            for stage_id, last in self._eval_requests(until_done):
+                payload = self._receive_eval(
+                    input_channel, stage_id, pending.pop(stage_id), cooperative
+                )
+                if payload is None:
+                    return {}
+                actions = self._eval_actions(payload, stage_id)
+                output, info = self.env_evaluate_step(actions, stage_id)
+                for key, value in info.items():
+                    eval_metrics[key].append(value)
+                if early_stop and not last and output.dones.any():
+                    self._send_eval(
+                        rollout_channel,
+                        output,
+                        stage_id,
+                        epoch_done=True,
+                        until_done=until_done,
+                    )
                     break
-
-            if not warming_up:
-                self.finish_rollout(mode="eval")
-        for stage_id in range(self.stage_num):
-            if self.eval_enable_offload:
-                get_env_attr(self.eval_env_list[stage_id], "offload")()
-
-        for key, value in eval_metrics.items():
-            eval_metrics[key] = torch.cat(value, dim=0).contiguous().cpu()
-
-        return {**eval_metrics, **self.eval_assignment.scoped(eval_metrics)}
+                if not last or prefetch:
+                    pending[stage_id] = self._send_eval(
+                        rollout_channel, output, stage_id, until_done=until_done
+                    )
+            self.finish_rollout(mode="eval")
+        return self._eval_results(eval_metrics)
 
     def finalize_eval_results(
         self, env_results: list[dict | None], step: int | None = None

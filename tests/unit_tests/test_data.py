@@ -3139,6 +3139,16 @@ def test_offline_lerobot_export_reuses_canonical_frame_conversion():
     assert frame["segment_id"].item() == 4
     assert frame["done"].item()
 
+    # A changed instruction labels only the actions predicted from the new input.
+    buffer["observations"].append(
+        {**buffer["observations"][0], "task_descriptions": ["place"]}
+    )
+    buffer["actions"].append(torch.tensor([3.0, 4.0]))
+    buffer["terminated"] = [False, True]
+    buffer["infos"].append({})
+    frames = collector._buffer_to_lerobot_ep(buffer, env_idx=0, is_success=True)
+    assert [frame["task"] for frame in frames] == ["pick", "place"]
+
 
 def _load_real_data_collector(monkeypatch):
     """Load ``collect_real_data.DataCollector`` by its repository path.
@@ -5312,6 +5322,37 @@ def test_eval_skips_the_rest_of_an_epoch_an_env_worker_ended_early():
     assert rollout.recv_from.call_count == len(done_flags)
     # The early-stop marker gets no actions.
     assert rollout.send_to.call_count == len(calls) == 6
+
+
+def test_eval_accepts_replacement_for_last_chunk_before_epoch_end():
+    rollout = _eval_rollout(decoupled=False)
+    rollout.eval_layout = EnvLayout(
+        OmegaConf.create({"max_steps_per_rollout_epoch": 2}), 1, "env.eval"
+    )
+    rollout.model_cfg = SimpleNamespace(num_action_chunks=1)
+    rollout._source_budgets = Mock(return_value={0: {0: 4}})
+    calls = []
+    rollout.predict = _record_predictions(calls)
+    # The first epoch needs a replacement. The second still gets both requests.
+    requests = iter(
+        [
+            {"eval_until_done": True},
+            {"eval_until_done": True},
+            {"eval_until_done": True},
+            {"eval_epoch_done": True},
+            {},
+            {},
+        ]
+    )
+    rollout.recv_from = Mock(
+        side_effect=lambda **kwargs: _received(
+            kwargs, [{"obs": {"states": torch.zeros(1, 2)}, **next(requests)}]
+        )
+    )
+    rollout.send_to = Mock()
+    asyncio.run(_unwrapped_evaluate()(rollout, Mock(), Mock()))
+    assert rollout.recv_from.call_count == 6
+    assert rollout.send_to.call_count == len(calls) == 5
 
 
 def test_rollout_routes_external_input_without_model_inference():

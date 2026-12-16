@@ -41,7 +41,29 @@ _COMMANDS = {
     "ready": ("start", "exit"),
     "running": ("pause", "stop", "exit"),
     "paused": ("start", "stop", "exit"),
+    "initializing": ("pause", "exit"),
+    "returning": ("pause", "exit"),
+    "settling": ("exit",),
     "completed": ("exit",),
+}
+
+_EXECUTION_LABELS = {
+    "holding": (
+        "真机保持初始姿态",
+        "正在保持初始姿态",
+        "持续发送初始姿态，模型动作尚未下发。",
+    ),
+    "handoff": (
+        "真机保持初始姿态",
+        "保持姿态 · 等待新预测",
+        "已确认模型接管，等待新预测。",
+    ),
+    "pending": (
+        "真机控制已授权",
+        "已确认 · 等待新预测",
+        "正在切换到新观测，准备下发。",
+    ),
+    "active": ("真机控制已授权", "正在下发", "模型动作正在发送给机器人。"),
 }
 
 
@@ -85,7 +107,9 @@ class Dashboard:
             if "phase" in values:
                 self._interrupt = False
                 if self.execution and values["phase"] != "running":
-                    self.execution.revoke()
+                    self.execution.revoke(
+                        keep_hold=values["phase"] in ("settling", "ready", "paused")
+                    )
             if values.get("message") and values["message"] != self._status.get(
                 "message"
             ):
@@ -97,30 +121,63 @@ class Dashboard:
                 )
             self._status.update(values)
 
+    def _controls(self) -> dict[str, Any]:
+        """Use the same permissions for the displayed controls and incoming commands."""
+        state = self._status
+        phase = state["phase"]
+        mode = self.execution.mode if self.execution else None
+        commands = _COMMANDS.get(phase, ())
+        if self._interrupt:
+            commands = tuple(c for c in commands if c != "start")
+        idle = not self._interrupt and phase in ("ready", "paused")
+        running = not self._interrupt and phase == "running"
+        preview = mode in ("preview", "holding")
+        revision = state.get("instruction_revision")
+        fresh = state["inferences"] > 0 and state.get("preview_revision") == revision
+        return {
+            "commands": commands,
+            "execution": mode,
+            "can_edit_instruction": revision is not None
+            and (idle or running)
+            and (preview or mode is None),
+            "can_initialize": idle
+            and mode == "preview"
+            and bool(state.get("hold_after_initialization")),
+            "can_enable": running and preview and fresh,
+            "can_return": running
+            and mode == "active"
+            and bool(state.get("return_on_stop")),
+        }
+
     def status(self) -> dict[str, Any]:
         """Return a snapshot of the controls, progress and events."""
         with self._lock:
-            commands = _COMMANDS.get(self._status["phase"], ())
-            mode = self.execution.mode if self.execution else None
-            status = dict(self._status)
-            if mode in ("pending", "active"):
-                active = mode == "active"
-                status.update(
-                    prediction_only=False,
-                    mode_label="真机控制已授权",
-                    phase_label="正在下发" if active else "已确认 · 等待新预测",
-                    message="模型动作正在发送给机器人。"
-                    if active
-                    else "正在切换到新观测，准备下发。",
-                )
-            return {
-                **status,
-                "execution": mode,
-                "events": list(self._events),
-                "commands": commands,
-                "controls_enabled": "stop" in commands or "start" in commands,
-                "exit_enabled": "exit" in commands,
-            }
+            status = {**self._status, **self._controls(), "events": list(self._events)}
+        commands = status["commands"]
+        status.update(
+            controls_enabled="stop" in commands or "start" in commands,
+            exit_enabled="exit" in commands,
+        )
+        mode, phase = status["execution"], status["phase"]
+        if phase in ("initializing", "returning"):
+            label = "回位" if phase == "returning" else "初始化"
+            status.update(
+                prediction_only=False,
+                mode_label="双臂回位" if phase == "returning" else "真机姿态初始化",
+                phase_label="正在停止" if mode == "preview" else "正在" + label,
+                message=status["pose_message"],
+            )
+        elif mode in _EXECUTION_LABELS:
+            title, label, message = _EXECUTION_LABELS[mode]
+            if mode == "holding" and phase == "running":
+                label = "保持姿态 · 推理预览"
+            status.update(
+                prediction_only=False,
+                mode_label=title,
+                phase_label=label,
+                message=message,
+            )
+        return status
 
     def instruction(self) -> tuple[int, str]:
         """Read the operator's latest instruction and its revision together."""
@@ -129,61 +186,89 @@ class Dashboard:
 
     def _submit(self, path: str, data: dict[str, Any]) -> dict[str, str] | None:
         command = data["command"]
+        # CLI playback commands can omit the run ID. Browser actions belong to one run.
+        local_command = path == "/api/command" and "run_id" not in data
+        if not local_command and data.get("run_id") != self._status["run_id"]:
+            return None
+        # Probing rollout must not block the operator from stopping the robot.
         if path == "/api/execution" and command == "heartbeat":
-            if not self.execution or data.get("run_id") != self._status["run_id"]:
-                return None
-            return self.execution.request(command, data.get("key", ""))
+            return (
+                self.execution.heartbeat(data.get("key", ""))
+                if self.execution
+                else None
+            )
+
         with self._lock:
-            phase = self._status["phase"]
+            controls = self._controls()
+            if path == "/api/command":
+                if command not in controls["commands"]:
+                    return None
+                if self.execution:
+                    self.execution.revoke(keep_hold=command in ("start", "stop"))
+                    if command == "pause" and self._status["phase"] in (
+                        "initializing",
+                        "returning",
+                    ):
+                        return {"message": "已中止"}
+                    self._interrupt = True
+                self._commands.put(command)
+                return {"message": "操作已提交"}
+
             if path == "/api/instruction":
-                instruction = data.get("instruction")
-                revision = self._status.get("instruction_revision")
+                text = data.get("instruction")
                 if (
                     command != "apply"
-                    or revision is None
-                    or data.get("run_id") != self._status["run_id"]
-                    or data.get("revision") != revision
-                    or phase not in ("ready", "running", "paused")
-                    or self._interrupt
-                    or (self.execution and self.execution.mode != "preview")
-                    or not isinstance(instruction, str)
-                    or not 0 < len(instruction.strip()) <= 512
+                    or not controls["can_edit_instruction"]
+                    or data.get("revision") != self._status["instruction_revision"]
+                    or not isinstance(text, str)
+                    or not 0 < len(text.strip()) <= 512
                 ):
                     return None
                 if self.execution:
-                    self.execution.revoke()
-                self._status.update(
-                    instruction=instruction.strip(), instruction_revision=revision + 1
-                )
+                    self.execution.revoke(keep_hold=True)
+                self._status["instruction"] = text.strip()
+                self._status["instruction_revision"] += 1
                 return {"instruction": self._status["instruction"]}
-            if path == "/api/execution":
-                if not self.execution or data.get("run_id") != self._status["run_id"]:
-                    return None
-                if command == "disable":
-                    self.execution.revoke()
-                    return {}
-                if (
-                    phase != "running"
-                    or self._interrupt
-                    or not self._status["inferences"]
-                    or self._status.get("preview_revision")
-                    != self._status.get("instruction_revision")
-                    or (
-                        command == "prepare"
-                        and data.get("revision")
-                        != self._status.get("instruction_revision")
-                    )
-                ):
-                    return None
-                return self.execution.request(command, data.get("key", ""))
-            if command not in _COMMANDS.get(phase, ()):
+
+            return self._submit_execution(data, controls)
+
+    def _submit_execution(
+        self, data: dict[str, Any], controls: dict[str, Any]
+    ) -> dict[str, str] | None:
+        if self.execution is None:
+            return None
+        command = data["command"]
+        key = data.get("key", "")
+        if command == "disable":
+            self.execution.revoke()
+            return {}
+        if command in ("prepare", "confirm"):
+            if not controls["can_enable"]:
                 return None
-            if self.execution and command in ("pause", "stop", "exit"):
-                # Revoke at receipt, even when the env is waiting for inference.
-                self._interrupt = True
-                self.execution.revoke()
-            self._commands.put(command)
-            return {"message": "操作已提交"}
+            if command == "prepare" and data.get("revision") != self._status.get(
+                "instruction_revision"
+            ):
+                return None
+            return self.execution.request(command, key)
+
+        if command in ("prepare_pose", "confirm_pose"):
+            if (
+                not controls["can_initialize"]
+                or data.get("hold_after_initialization") is not True
+            ):
+                return None
+            phase, message, action = "initializing", "连接控制器", "initialize"
+        elif command in ("return_pose", "stop_and_return") and controls["can_return"]:
+            phase, message, action = "returning", "正在准备回位", command
+        else:
+            return None
+        result = self.execution.request(command, key)
+        if result and "token" in result:
+            self._status.update(
+                phase=phase, pose_message=message, preview_revision=None
+            )
+            self._commands.put(action)
+        return result
 
     def next_command(self, timeout: float = 0) -> str | None:
         """Read one operator request, waiting at most timeout seconds."""
@@ -252,18 +337,13 @@ class Dashboard:
                 ):
                     self.send_error(404)
                     return
-                if (
-                    self.headers.get_content_type() != "application/json"
-                    or self.headers.get("Origin", ui.url) != ui.url
-                    or (
-                        self.path != "/api/command"
-                        and (
-                            self.headers.get("Origin") != ui.url
-                            or self.headers.get("Host")
-                            != ui.url.removeprefix("http://")
-                        )
-                    )
-                ):
+                origin = self.headers.get("Origin")
+                local = origin == ui.url and self.headers.get(
+                    "Host"
+                ) == ui.url.removeprefix("http://")
+                if self.path == "/api/command":
+                    local = origin in (None, ui.url)
+                if self.headers.get_content_type() != "application/json" or not local:
                     self.send_error(403)
                     return
                 try:

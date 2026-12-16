@@ -37,6 +37,25 @@ if TYPE_CHECKING:
 
     from ...robots.unitree_g1 import G1RobotConfig
 
+# Arm reference in left/right DDS order from robotdeploy's worldaction RTC client.
+INITIAL_ARM_Q = (
+    -0.21,
+    0.77,
+    0.24,
+    0.04,
+    -0.52,
+    0.10,
+    -1.21,
+    0.09,
+    -0.90,
+    -0.43,
+    -0.49,
+    0.81,
+    0.56,
+    0.99,
+)
+
+
 CAMERAS = {
     "cam_left_high": "observation.images.head_stereo_left",
     "cam_left_wrist": "observation.images.wrist_left",
@@ -135,12 +154,19 @@ def open_g1_simulation(stopped: threading.Event) -> Iterator[JointRobot]:
         yield robot
 
 
-def solve_g1_action(action: Action, state: Observation) -> Observation:
-    """Solve a joint command using fresh measured arm and lower-body feedback."""
+def solve_g1_action(
+    action: Action,
+    state: Observation,
+    *,
+    fixed_waist: bool = False,
+) -> Observation:
+    """Convert fresh joint feedback and wrist targets into a validated DDS command."""
     from g1_deploy.joint.ik import WBC_IK
     from g1_deploy.joint.kinematics import xyzrpy_action_to_all_actions
 
-    count = WBC_IK.fallback_count_waist
+    if "action.pivot" in action:
+        _vector(action["action.pivot"], 7, "pivot")
+    counts = WBC_IK.fallback_count, WBC_IK.fallback_count_waist
     solved = xyzrpy_action_to_all_actions(
         action,
         current_lr_arm_q=_arms(state),
@@ -148,8 +174,9 @@ def solve_g1_action(action: Action, state: Observation) -> Observation:
         current_lower_body=_vector(
             state["observation.state.live_lower_body"], 15, "lower_body"
         ),
+        fixed_waist=fixed_waist,
     )
-    if WBC_IK.fallback_count_waist != count:
+    if counts != (WBC_IK.fallback_count, WBC_IK.fallback_count_waist):
         raise RuntimeError("G1 IK returned a fallback instead of a solution.")
     for key, width in (
         ("left_arm", 7),
@@ -277,6 +304,10 @@ class G1Connection(Arm):
         self._gate = threading.Condition()
         self._deadline: float | None = None
         self._publish_if_allowed: Callable[[Callable[[], None]], bool] | None = None
+        self._initial_pose: Observation | None = None
+        self._hold_guard: Callable[[Callable[[], None]], bool] | None = None
+        self._hold_failure: Callable[[], None] | None = None
+        self._next_hold = 0.0
         self._shutdown = False
 
     @property
@@ -368,19 +399,63 @@ class G1Connection(Arm):
                 if self._deadline is None:
                     self._gate.wait()
                     continue
-                remaining = self._deadline - time.monotonic()
-                if remaining > 0:
-                    self._gate.wait(remaining)
-                    continue
-                get_logger().error("G1 command deadline expired. Reset required.")
+                now = time.monotonic()
+                if now < self._deadline:
+                    if self._hold_guard is None:
+                        self._gate.wait(self._deadline - now)
+                        continue
+                    if now < self._next_hold:
+                        self._gate.wait(min(self._deadline, self._next_hold) - now)
+                        continue
+                    try:
+                        if self._repeat_initial_pose():
+                            continue
+                    except Exception:
+                        get_logger().exception("G1 pose hold failed.")
+                else:
+                    get_logger().error("G1 command deadline expired. Reset required.")
+                if self._hold_failure is not None:
+                    self._hold_failure()
                 try:
                     self.stop()
                 except RuntimeError:
                     get_logger().exception("G1 failed to send the stop command.")
 
+    def hold_initial_pose(
+        self,
+        guard: Callable[[Callable[[], None]], bool],
+        on_failure: Callable[[], None],
+    ) -> None:
+        """Refresh the last stationary initialization target until stopped or replaced."""
+        with self._gate:
+            self._check_running()
+            if self._initial_pose is None or np.any(
+                self._initial_pose["action.pivot"][:3]
+            ):
+                raise RuntimeError("Expected a stationary G1 initialization command.")
+            self._hold_guard = guard
+            self._hold_failure = on_failure
+            self._next_hold = time.monotonic() + 1 / 30
+            self._gate.notify_all()
+
+    def _repeat_initial_pose(self) -> bool:
+        # The same gate serializes the watchdog, stop and first policy write.
+        self._camera.read(timeout=0)
+        self._robot.grippers.observation()
+        self._robot.arm_state_observation()
+        now = time.monotonic()
+        if now >= self._deadline or not self._hold_guard(
+            lambda: self._robot.publish_action(self._initial_pose)
+        ):
+            return False
+        self._deadline = now + self.timeout
+        self._next_hold = max(self._next_hold + 1 / 30, now + 1 / 30 - 0.001)
+        return True
+
     def stop(self) -> None:
         """Latch the stop before asking the local controller to stop the pivot."""
         with self._gate:
+            self._initial_pose = self._hold_guard = self._hold_failure = None
             if self._deadline is None:
                 return
             self._deadline = None
@@ -419,7 +494,7 @@ class G1Connection(Arm):
             poses.append(np.concatenate([ee[:3], rot6d_to_rpy(ee[3:])]))
         self._ik.reset(q)
         count = self._ik.fallback_count_waist
-        self._ik.solve_base_ik_adaptive_waist(*poses, lower, lower[12:15], q)
+        self._ik.solve_base_ik_adaptive_waist(*poses, lower, q)
         self._ik.reset(q)
         if self._ik.fallback_count_waist != count:
             raise RuntimeError("G1 IK returned a fallback during warmup.")
@@ -435,6 +510,35 @@ class G1Connection(Arm):
         state = self._robot.live_observation()
         return _pack_state({k: state[f"observation.state.{k}"] for k in STATE_FIELDS})
 
+    def initial_pose_targets(self, steps: int) -> Iterator[Action]:
+        """Open both grippers while moving the wrists to the initial pose."""
+        from g1_deploy.joint.kinematics import FIXED_PIVOT
+        from scipy.spatial.transform import Rotation, Slerp
+
+        state = self._robot.arm_state_observation()
+        grippers = {
+            "action.left_gripper": np.array([4.2]),
+            "action.right_gripper": np.array([4.2]),
+        }
+        lower = _vector(state["observation.state.live_lower_body"], 15, "lower_body")
+        start = np.asarray(self._ik.solve_fk_base(_arms(state), lower))
+        end = np.asarray(self._ik.solve_fk_base(np.array(INITIAL_ARM_Q), lower))
+        t = np.linspace(0, 1, steps + 1)
+        blend = t * t * (3 - 2 * t)
+        trajectories = []
+        for first, last in zip(start, end, strict=True):
+            xyz = first[:3] + blend[:, None] * (last[:3] - first[:3])
+            rotations = Rotation.from_euler("xyz", [first[3:], last[3:]])
+            rpy = Slerp([0, 1], rotations)(blend).as_euler("xyz")
+            trajectories.append(np.column_stack((xyz, rpy)))
+        for left, right in zip(*trajectories, strict=True):
+            yield {
+                "action.left_ee_rpy": _vector(left, 6, "left wrist"),
+                "action.right_ee_rpy": _vector(right, 6, "right wrist"),
+                **grippers,
+                "action.pivot": FIXED_PIVOT.copy(),
+            }
+
     def get_observation(self) -> Observation:
         """Read the arm state shared with the three camera views."""
         return {"proprio": self.read_state()["proprio"]}
@@ -445,7 +549,11 @@ class G1Connection(Arm):
         return _snapshot(images, self.read_proprio())
 
     def send_action(
-        self, action: Action, *, wait_for_tick: Callable[[], bool] | None = None
+        self,
+        action: Action,
+        *,
+        wait_for_tick: Callable[[], bool] | None = None,
+        fixed_waist: bool = False,
     ) -> Observation:
         """Solve before the publication deadline. A cancelled tick sends nothing."""
         self._check_running()
@@ -453,7 +561,7 @@ class G1Connection(Arm):
             self._robot.grippers.observation()
             state = self._robot.arm_state_observation()
             measured_at = time.monotonic()
-            solved = solve_g1_action(action, state)
+            solved = solve_g1_action(action, state, fixed_waist=fixed_waist)
             # Wait outside the watchdog lock and revalidate feedback before writing.
             if wait_for_tick is not None and not wait_for_tick():
                 return {}
@@ -470,6 +578,8 @@ class G1Connection(Arm):
                     def write() -> None:
                         self._published = True
                         self._robot.publish_action(solved)
+                        self._initial_pose = solved if fixed_waist else None
+                        self._hold_guard = self._hold_failure = None
 
                     if self._publish_if_allowed is None:
                         write()

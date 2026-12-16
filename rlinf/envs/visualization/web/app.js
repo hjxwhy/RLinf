@@ -6,7 +6,7 @@ const buttons = document.querySelectorAll('[data-command]');
 const groups = new Map();
 const cameras = new Map();
 let frames = [], cursor = 0, runId, lastPreview = 0, busy = false, exiting = false;
-let challenge = '', lease = '', heartbeatPending = false, dialogTimer;
+let dialog, dialogTimer, lease = '', heartbeatPending = '';
 let lastStatus, saving = false, instructionError = '';
 
 function showInstruction(s) {
@@ -14,18 +14,17 @@ function showInstruction(s) {
   const editable = s.instruction_revision != null;
   $('instructionEditor').hidden = !editable;
   if (!editable) return false;
-  const locked = s.execution && s.execution !== 'preview';
-  if (locked) input.value = s.instruction;
+  if (!s.can_edit_instruction) input.value = s.instruction;
   const dirty = input.value.trim() !== s.instruction;
   const previewed = s.preview_revision === s.instruction_revision;
-  input.disabled = saving || locked || s.phase === 'completed';
+  input.disabled = saving || !s.can_edit_instruction;
   $('applyInstruction').disabled = input.disabled || !dirty || !input.value.trim();
   $('instructionHint').textContent = instructionError || (
-    locked ? '关闭下发后可编辑' :
+    !s.can_edit_instruction ? '' :
     saving ? '正在应用…' :
     dirty ? (input.value.trim() ? '修改尚未应用' : '请输入任务指令') :
-    previewed ? '已收到本指令的预测' :
-    s.phase === 'running' ? '等待新预测…' : '下次推理使用');
+    previewed ? '已应用' :
+    s.phase === 'running' ? '等待预测…' : '');
   return dirty || saving;
 }
 
@@ -40,112 +39,148 @@ $('applyInstruction').onclick = async () => {
   instructionError = '';
   showStatus(lastStatus);
   try {
-    await request('/api/instruction', {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({command: 'apply', run_id: id, revision, instruction})
-    });
+    await post('instruction', 'apply', {revision, instruction});
     if (id === runId) clearDialog();
   } catch {
     if (id === runId) instructionError = '未应用，请检查状态后重试';
   } finally {
-    saving = false;
+    if (id === runId) saving = false;
   }
 };
 
-async function executionCommand(command, key = '') {
-  return request('/api/execution', {
+function post(path, command, fields = {}) {
+  return request('/api/' + path, {
     method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({run_id: runId, command, key, revision: lastStatus.instruction_revision}),
+    body: JSON.stringify({run_id: runId, command, ...fields}),
     keepalive: command === 'disable'
   });
 }
 
+function executionCommand(command, key = '') {
+  return post('execution', command, {key, revision: lastStatus.instruction_revision,
+    hold_after_initialization: lastStatus.hold_after_initialization});
+}
+
 function clearDialog() {
   clearTimeout(dialogTimer);
-  challenge = '';
+  dialog = null;
   $('checkedRobot').checked = false;
   $('confirm').disabled = true;
   $('confirmation').close();
 }
 
 function releaseExecution() {
+  const id = runId;
   lease = '';
   clearDialog();
   executionCommand('disable').catch(() => {
-    $('executionHint').textContent = '未收到关闭确认，请检查机器人状态。';
+    if (id === runId) $('executionHint').textContent = '未收到关闭确认，请检查机器人状态。';
   });
 }
 
-function showExecution(s) {
+function showExecution(s, dirty) {
   const mode = s.execution;
   $('execution').hidden = !mode;
   if (!mode) return;
-  const preview = mode === 'preview';
+  const holding = mode === 'holding';
+  const moving = ['initializing', 'returning'].includes(s.phase);
+  const canEnable = s.can_enable && (!holding || Boolean(lease));
   $('execution').dataset.mode = mode;
-  $('confirmTask').textContent = '当前指令 · ' + s.instruction;
-  $('movement').textContent = s.pivot_enabled
-    ? '将控制双臂、夹爪和底盘，机器人可能移动。'
-    : '将控制双臂及夹爪，机器人可能运动。';
-  $('executionState').textContent = {preview:'仅预览', pending:'已确认 · 等待新预测', active:'正在下发'}[mode];
-  $('executionHint').textContent = preview
-    ? '请先检查预测动作和任务指令。只有本机确认后才会下发。'
-    : '请保持本页可见。暂停或失联后，需重新确认。';
-  $('enable').hidden = !preview;
-  $('disable').hidden = preview;
-  $('enable').disabled = busy || s.phase !== 'running' || !s.inferences ||
-    s.instruction_revision !== s.preview_revision;
-  if (s.phase !== 'running' || !preview) clearDialog();
+  $('executionState').textContent = mode === 'preview' && !moving ? '仅预览' : s.phase_label;
+  if (mode === 'preview') $('executionHint').textContent = '';
+  $('initialize').hidden = !s.can_initialize;
+  $('initialize').disabled = busy || dirty || !s.can_initialize;
+  $('poseMessage').hidden = !s.can_initialize || !s.pose_message;
+  $('poseMessage').textContent = s.pose_message || '';
+  $('enable').hidden = s.phase !== 'running' || !(holding || mode === 'preview');
+  $('enable').textContent = holding ? '允许模型接管…' : '开启真机下发…';
+  $('enable').disabled = busy || dirty || !canEnable;
+  $('disable').hidden = mode === 'preview' || moving;
+  $('disable').textContent = holding || mode === 'handoff' ? '停止保持' :
+    s.can_return && lease ? '停止下发并回位' : '关闭下发';
+  if (dialog && !(dialog.pose ? s.can_initialize : canEnable)) clearDialog();
 }
 
-$('enable').onclick = async () => {
-  const id = runId;
+async function requestConfirmation(pose) {
+  const {run_id: id, phase, instruction_revision: revision} = lastStatus;
   try {
-    const result = await executionCommand('prepare');
-    if (id !== runId || document.hidden) return;
+    const result = await executionCommand(pose ? 'prepare_pose' : 'prepare', pose ? '' : lease);
+    if (id !== runId || document.hidden || phase !== lastStatus.phase ||
+        revision !== lastStatus.instruction_revision) return;
     clearDialog();
-    challenge = result.challenge;
-    $('checkedRobot').checked = false;
-    $('confirm').disabled = true;
+    dialog = {pose, key: result.challenge};
+    $('confirmTitle').textContent = pose ? '初始化姿态' : '开启真机下发';
+    $('movement').textContent = pose
+      ? '双臂和夹爪移至初始姿态并保持。'
+      : lastStatus.pivot_enabled ? '双臂、夹爪和底盘' : '双臂和夹爪';
+    $('confirmTask').hidden = pose;
+    $('confirmTask').textContent = '当前指令 · ' + lastStatus.instruction;
+    $('confirm').textContent = pose ? '确认初始化' : '确认下发';
     $('confirmation').showModal();
     dialogTimer = setTimeout(clearDialog, 15000);
   } catch {
-    $('executionHint').textContent = '当前不能授权，请检查推理状态。';
+    if (id === runId) $('executionHint').textContent = '当前不能授权，请检查推理状态。';
   }
-};
+}
+$('initialize').onclick = () => requestConfirmation(true);
+$('enable').onclick = () => requestConfirmation(false);
 $('checkedRobot').onchange = () => { $('confirm').disabled = !$('checkedRobot').checked; };
 $('cancel').onclick = clearDialog;
 $('confirmation').oncancel = clearDialog;
-$('confirm').onclick = async () => {
-  if (!challenge || !$('checkedRobot').checked || document.hidden) return;
-  const key = challenge, id = runId;
+$('confirm').onclick = () => {
+  if (!dialog || !$('checkedRobot').checked || document.hidden) return;
+  const {pose, key} = dialog;
   clearDialog();
+  return sendCommand(pose ? 'confirm_pose' : 'confirm', key);
+};
+
+async function sendCommand(command, key) {
+  if (busy) return;
+  const id = runId;
+  busy = true;
+  buttons.forEach(b => b.disabled = true);
   try {
-    const result = await executionCommand('confirm', key);
+    if (!key) {
+      await post('command', command);
+      if (id === runId) exiting = command === 'exit';
+      return;
+    }
+    const result = await executionCommand(command, key);
     if (id !== runId) return;
     if (document.hidden) return releaseExecution();
     lease = result.token;
     $('enable').hidden = true;
-    $('disable').hidden = false;
-  } catch {
-    releaseExecution();
+    $('disable').hidden = command === 'confirm_pose';
+    if (command === 'return_pose' || command === 'stop_and_return') {
+      await executionCommand('heartbeat', lease);
+    }
+  } catch (error) {
+    if (id !== runId) return;
+    if (key) releaseExecution();
+    $(key ? 'executionHint' : 'message').textContent = error.message;
+  } finally {
+    if (id === runId) busy = false;
   }
-};
-$('disable').onclick = releaseExecution;
+}
+
+$('disable').onclick = () => lastStatus.can_return && lease
+  ? sendCommand('return_pose', lease) : releaseExecution();
+
 function leavePage() {
-  if (lease || challenge) releaseExecution();
+  if (lease || dialog) releaseExecution();
 }
 window.addEventListener('pagehide', leavePage);
 document.addEventListener('visibilitychange', () => { if (document.hidden) leavePage(); });
 setInterval(async () => {
-  if (!lease || heartbeatPending || document.hidden) return;
+  if (!lease || heartbeatPending === lease || document.hidden) return;
   const key = lease;
-  heartbeatPending = true;
+  heartbeatPending = key;
   try {
     await executionCommand('heartbeat', key);
   } catch {
     if (key === lease) lease = '';
   } finally {
-    heartbeatPending = false;
+    if (key === heartbeatPending) heartbeatPending = '';
   }
 }, 200);
 
@@ -153,6 +188,7 @@ function resetView(id) {
   clearDialog();
   lease = '';
   runId = id;
+  busy = saving = exiting = false;
   frames = [];
   cursor = lastPreview = 0;
   groups.clear();
@@ -173,9 +209,8 @@ function showStatus(s) {
     instructionError = '';
   }
   lastStatus = s;
-  showExecution(s);
   const dirty = showInstruction(s);
-  if (dirty) $('enable').disabled = true;
+  showExecution(s, dirty);
   document.title = $('title').textContent = s.title || 'RLinf 评测控制台';
   $('mode').textContent = ['RLinf', s.mode_label].filter(Boolean).join(' · ');
   $('phase').textContent = $('runTitle').textContent =
@@ -183,23 +218,21 @@ function showStatus(s) {
   $('dot').className = 'dot ' + s.phase;
   $('fsm').hidden = s.fsm == null;
   $('fsm').textContent = 'FSM ' + s.fsm;
-  $('message').textContent = s.message || '';
-  const verb = s.prediction_only || s.execution ? '推理' : '执行';
-  if (s.prediction_only && s.phase === 'ready') $('message').textContent = '点击开始推理，仅在本机预览预测动作。';
-  if (s.prediction_only && s.phase === 'running') $('message').textContent = '正在预览模型预测，未向机器人发送控制指令。';
-  if (s.execution && s.phase === 'paused') {
-    $('message').textContent = '已暂停并撤销授权，继续后仅预览。';
-  }
-  $('stepLabel').textContent = s.prediction_only || s.execution ? '预测帧数' : '执行帧数';
-  $('commandLabel').textContent = s.prediction_only || s.execution ? '预测动作' : '下发动作';
-  document.querySelector('label.live').hidden = Boolean(s.prediction_only || s.execution);
+  $('message').textContent = s.reusable && ['ready', 'running', 'paused'].includes(s.phase) ? '' : s.message || '';
+  const preview = Boolean(s.prediction_only || s.execution);
+  const verb = preview ? '推理' : '执行';
+  $('stepLabel').textContent = preview ? '预测帧数' : '执行帧数';
+  $('commandLabel').textContent = preview ? '预测动作' : '下发动作';
+  document.querySelector('label.live').hidden = preview;
   for (const button of buttons) {
     button.disabled = busy || !s.commands.includes(button.dataset.command);
-    if (button.dataset.command === 'start') {
+    if (button.dataset.command === 'pause') {
+      button.textContent = s.phase === 'returning' ? '中止回位' : s.phase === 'initializing' ? '中止初始化' : '暂停';
+    } else if (button.dataset.command === 'start') {
       if (dirty) button.disabled = true;
       button.textContent = (s.phase === 'paused' ? '继续' : '开始') + verb;
     } else if (button.dataset.command === 'stop') {
-      button.textContent = '停止本次' + verb;
+      button.textContent = s.can_return && lease ? '停止推理并回位' : '停止' + verb;
     }
   }
   for (const key of ['steps', 'inferences', 'source', 'server']) $(key).textContent = s[key] ?? '—';
@@ -214,7 +247,7 @@ function showStatus(s) {
   $('exports').hidden = !s.exports;
   $('recordPath').textContent = s.trace_path || '';
   document.querySelectorAll('.downloads a').forEach(a => a.classList.toggle('disabled', !s.steps));
-  $('events').replaceChildren(...s.events.reverse().map(event => {
+  $('events').replaceChildren(...s.events.slice().reverse().map(event => {
     const row = document.createElement('div'), time = document.createElement('time');
     row.className = 'event';
     time.textContent = event.time;
@@ -344,6 +377,7 @@ async function poll() {
   } catch {
     leavePage();
     $('instruction').disabled = true;
+    $('initialize').disabled = true;
     $('applyInstruction').disabled = true;
     $('enable').disabled = true;
     $('phase').textContent = exiting ? '已退出' : '连接中断';
@@ -359,22 +393,9 @@ async function poll() {
 }
 
 for (const button of buttons) {
-  button.onclick = async () => {
-    if (busy) return;
-    busy = true;
-    buttons.forEach(b => b.disabled = true);
-    try {
-      await request('/api/command', {
-        method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({command: button.dataset.command})
-      });
-      exiting = button.dataset.command === 'exit';
-    } catch (error) {
-      $('message').textContent = error.message;
-    } finally {
-      busy = false;
-    }
-  };
+  const command = button.dataset.command;
+  button.onclick = () => command === 'stop' && lastStatus.can_return && lease
+    ? sendCommand('stop_and_return', lease) : sendCommand(command);
 }
 document.querySelector('.charts-panel').onchange = draw;
 $('saveChart').onclick = () => {

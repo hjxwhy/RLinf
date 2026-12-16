@@ -509,7 +509,7 @@ class CollectEpisode(gym.Wrapper):
 
     def _record_step(self, action, obs, reward, terminated, truncated, info) -> None:
         """Record one transition into every env's buffer."""
-        self._global_step += 1
+        has_transition = False
 
         has_final_obs = isinstance(info, dict) and "final_observation" in info
         if has_final_obs:
@@ -541,6 +541,21 @@ class CollectEpisode(gym.Wrapper):
                     env_info.pop("final_observation")
                     env_info.pop("final_info")
 
+            # A policy restart refreshes the next action's input without taking a step.
+            if self._bool_from_env_info(env_info, "restart_policy"):
+                if self.streaming:
+                    self._seed_reset_frame(env_idx, env_obs)
+                else:
+                    self._buffers[env_idx]["observations"][-1] = env_obs
+                continue
+            if self._bool_from_env_info(env_info, "operator_truncated"):
+                if not self.streaming:
+                    buf = self._buffers[env_idx]
+                    buf["truncated"][-1] = self._slice_copy(truncated, env_idx)
+                    buf["infos"][-1]["operator_truncated"] = True
+                continue
+
+            has_transition = True
             record_reset = self._bool_from_env_info(env_info, "record_reset")
             pre_record = self._bool_from_env_info(env_info, "pre_record")
 
@@ -570,6 +585,11 @@ class CollectEpisode(gym.Wrapper):
                 self._stream_record_frame(env_idx, action, env_obs, env_info)
             else:
                 buf = self._buffers[env_idx]
+                # RTC may still be executing the previous instruction while a replan is pending.
+                if "action_task" in env_info:
+                    buf["observations"][-1]["task_descriptions"] = env_info[
+                        "action_task"
+                    ]
                 buf["observations"].append(env_obs)
                 buf["actions"].append(self._slice_copy(action, env_idx))
                 buf["rewards"].append(self._slice_copy(reward, env_idx))
@@ -577,6 +597,8 @@ class CollectEpisode(gym.Wrapper):
                 buf["truncated"].append(self._slice_copy(truncated, env_idx))
                 buf["infos"].append(env_info)
                 buf["segment_ids"].append(int(self._segment_ids[env_idx]))
+        if has_transition:
+            self._global_step += 1
 
     def _reset_env_buffer(self, env_idx: int) -> None:
         """Advance episode counter, clear the buffer, and carry over pending obs."""
@@ -670,12 +692,9 @@ class CollectEpisode(gym.Wrapper):
 
     def _stream_update_task(self, env_idx: int, env_obs: Any) -> None:
         """Track the latest task description carried by an observation."""
-        if not isinstance(env_obs, dict) or "task_descriptions" not in env_obs:
-            return
-        desc = env_obs["task_descriptions"]
-        if isinstance(desc, (list, tuple)):
-            desc = desc[env_idx] if len(desc) == self.num_envs else desc[0]
-        self._stream_task[env_idx] = str(desc)
+        task = self._task_description(env_obs, env_idx)
+        if task is not None:
+            self._stream_task[env_idx] = task
 
     def _stream_record_frame(
         self, env_idx: int, action: Any, env_obs: Any, env_info: Any
@@ -717,7 +736,9 @@ class CollectEpisode(gym.Wrapper):
         frame = LeRobotFrame.from_values(
             observation=prev_obs,
             action=np_action,
-            task=self._stream_task[env_idx] or "unknown task",
+            task=env_info.get("action_task")
+            or self._stream_task[env_idx]
+            or "unknown task",
             intervene_flag=intervene_flag,
             segment_id=int(self._segment_ids[env_idx]),
         )
@@ -942,7 +963,11 @@ class CollectEpisode(gym.Wrapper):
             return None
         if len(obs_steps) > len(actions):
             obs_steps = obs_steps[: len(actions)]
-        task_desc = self._extract_task_description(buf, env_idx)
+        fallback_task = None
+        for obs in reversed(buf["observations"]):
+            fallback_task = self._task_description(obs, env_idx)
+            if fallback_task is not None:
+                break
         steps: list[dict[str, Any]] = []
         first_term_step: Optional[int] = None
         for i, action in enumerate(actions):
@@ -970,7 +995,9 @@ class CollectEpisode(gym.Wrapper):
             frame = LeRobotFrame.from_values(
                 observation=obs,
                 action=np_action,
-                task=task_desc,
+                task=self._task_description(obs, env_idx)
+                or fallback_task
+                or "unknown task",
                 intervene_flag=intervene_flag,
                 segment_id=seg_id,
             )
@@ -1270,15 +1297,13 @@ class CollectEpisode(gym.Wrapper):
 
         return self._extract_success_from_source(info)
 
-    def _extract_task_description(self, buf: dict, env_idx: int) -> str:
-        for obs in reversed(buf["observations"]):
-            if not isinstance(obs, dict) or "task_descriptions" not in obs:
-                continue
-            desc = obs["task_descriptions"]
-            if isinstance(desc, (list, tuple)):
-                return str(desc[env_idx] if len(desc) == self.num_envs else desc[0])
-            return str(desc)
-        return "unknown task"
+    def _task_description(self, obs: Any, env_idx: int) -> str | None:
+        if not isinstance(obs, dict) or "task_descriptions" not in obs:
+            return None
+        desc = obs["task_descriptions"]
+        if isinstance(desc, (list, tuple)):
+            desc = desc[env_idx] if len(desc) == self.num_envs else desc[0]
+        return str(desc)
 
     def _slice_data(self, data, env_idx: int):
         """Slice batched data for a single env without copying."""

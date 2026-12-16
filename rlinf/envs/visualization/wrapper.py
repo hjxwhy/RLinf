@@ -43,7 +43,6 @@ class DashboardWrapper(gym.Wrapper):
         stopped: threading.Event,
         preview: Callable[[Dashboard], None],
         pause: Callable[[], None],
-        refresh: Callable[[], Any] | None = None,
         export: Callable[[str], bytes] | None = None,
     ) -> None:
         super().__init__(env)
@@ -51,7 +50,6 @@ class DashboardWrapper(gym.Wrapper):
         self._stopped = stopped
         self._preview = preview
         self._pause = pause
-        self._refresh = refresh
         self._export = export
         self.dashboard: Dashboard | None = None
 
@@ -67,26 +65,51 @@ class DashboardWrapper(gym.Wrapper):
                 phase="ready", phase_label="等待开始", message="点击开始执行评测"
             )
             get_logger().info("RLinf dashboard %s", self.dashboard.url)
-            self._wait_for_start(self.dashboard)
+            self._process_commands("ready")
             if self._stopped.is_set():
                 info = {**info, "operator_truncated": True}
-            elif self._refresh is not None:
-                self._last_obs = self._refresh()
+            else:
+                self._last_obs = self._refresh_inputs()
             return self._last_obs, info
         except BaseException:
             self.close()
             raise
 
-    def _wait_for_start(self, ui: Dashboard) -> None:
+    def _refresh_inputs(self) -> Any:
+        """Return the observation for the first prediction after Start."""
+        return self._last_obs
+
+    def _process_commands(self, phase: str) -> None:
+        """Wait while idle and check once between actions while running."""
         while not self._stopped.is_set():
-            command = ui.next_command(timeout=0.05)
-            if command == "start":
-                ui.update(
-                    phase="running", phase_label="正在执行", message="正在执行评测"
-                )
+            command = self.dashboard.next_command(
+                timeout=0 if phase == "running" else 0.05
+            )
+            if phase == "completed" and command != "exit":
+                continue
+            if command is not None:
+                phase = self._handle_command(command, phase)
+            if phase == "running":
                 return
-            if command in ("stop", "exit"):
-                self._stopped.set()
+
+    def _handle_command(self, command: str, phase: str) -> str:
+        """Apply one command and return the playback phase."""
+        if command == "start":
+            self.dashboard.update(
+                phase="running", phase_label="正在执行", message="正在执行评测"
+            )
+            return "running"
+        if command == "pause":
+            self._pause()
+            self.dashboard.update(
+                phase="paused", phase_label="已暂停", message="已暂停"
+            )
+            return "paused"
+        if command in ("stop", "exit"):
+            self._stopped.set()
+            if phase == "running":
+                self._pause()
+        return phase
 
     def step(self, action: Any) -> tuple[Any, float, bool, bool, dict[str, Any]]:
         """Handle controls between actions and retain completed traces until exit."""
@@ -94,17 +117,10 @@ class DashboardWrapper(gym.Wrapper):
         if ui is None:
             raise gym.error.ResetNeeded("Reset the dashboard before stepping.")
         try:
-            command = ui.next_command()
-            if command == "pause":
-                self._pause()
-                ui.update(phase="paused", phase_label="已暂停", message="已暂停")
-                self._wait_for_start(ui)
-            elif command in ("stop", "exit"):
-                self._stopped.set()
-                self._pause()
+            self._process_commands("running")
             if self._stopped.is_set():
                 return self._last_obs, 0.0, False, True, {"operator_truncated": True}
-            result = self.env.step(action)
+            result = self._step_episode(action)
             self._last_obs = result[0]
             if (result[2] or result[3]) and not self._stopped.is_set():
                 ui.update(
@@ -112,13 +128,17 @@ class DashboardWrapper(gym.Wrapper):
                     phase_label="执行完成",
                     message="评测已完成，点击退出结束。",
                 )
-                while not self._stopped.is_set():
-                    if ui.next_command(timeout=0.1) == "exit":
-                        self._stopped.set()
+                self._process_commands("completed")
             return result
         except BaseException:
             self.close()
             raise
+
+    def _step_episode(
+        self, action: Any
+    ) -> tuple[Any, float, bool, bool, dict[str, Any]]:
+        """Process a policy action after any pending operator commands."""
+        return self.env.step(action)
 
     def _close_dashboard(self) -> None:
         if self.dashboard is not None:

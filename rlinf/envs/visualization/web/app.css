@@ -22,7 +22,8 @@ h2 { font-size:17px; margin:0 0 12px; letter-spacing:-.25px }
 .muted,.small,.hint { color:var(--muted) }
 .small { font-size:12px; margin:10px 0 }
 .hint { font-size:11px; margin:13px 0 18px; line-height:1.7 }
-#message { min-height:44px; font-size:12px; overflow-wrap:anywhere }
+#message { font-size:12px; overflow-wrap:anywhere }
+#message:empty, #executionHint:empty { display:none }
 #instructionEditor { margin:12px 0 }
 #instructionEditor label { color:var(--ink); font-weight:600 }
 #instruction { display:block; width:100%; resize:vertical; margin:6px 0; border:1px solid #cdd8e0; border-radius:7px; padding:9px; font:inherit; color:var(--ink) }
@@ -46,7 +47,8 @@ button:disabled { opacity:.4; cursor:not-allowed }
 .execution .small { overflow-wrap:anywhere }
 .execution .small:last-child { margin-bottom:0 }
 .execution button { width:100%; font-size:13px }
-.execution[data-mode=active], .execution[data-mode=pending] { background:#fff2ef; border-color:#e8b7ae; color:#a43132 }
+.execution:not([data-mode=preview]) { background:#fff2ef; border-color:#e8b7ae; color:#a43132 }
+.execution button + button:not([hidden]) { margin-top:8px }
 dialog { color:var(--ink); border:none; padding:26px; max-width:min(420px,90vw); border-radius:14px; box-shadow:0 14px 60px #10243344 }
 dialog::backdrop { background:#14233099 }
 dialog label { display:flex; align-items:center; gap:8px; margin:20px 0; font-weight:600; color:var(--ink) }

@@ -63,6 +63,46 @@ class _PendingReplan:
         return self.response.wait()
 
 
+@dataclass
+class RTCActionBuffer:
+    """Track one uninterrupted sequence of RTC chunks and inference delays."""
+
+    actions: torch.Tensor | np.ndarray
+    chunk_id: int
+    delays: deque[int]
+    index: int = 0
+
+    def replan_request(self, obs: dict[str, Any]) -> RTCRequest:
+        """Predict delay from the slowest recent response."""
+        return RTCRequest(
+            obs=obs,
+            request_type="replan",
+            executed_horizon=self.index,
+            predicted_delay_steps=max(self.delays),
+            chunk_id=self.chunk_id + 1,
+        )
+
+    def replace(
+        self, actions: torch.Tensor | np.ndarray, chunk_id: int, delay: int
+    ) -> None:
+        """Skip actions whose control steps elapsed during inference."""
+        self.actions = actions
+        self.chunk_id = chunk_id
+        self.index = delay
+        self.delays.append(delay)
+
+    @property
+    def exhausted(self) -> bool:
+        """Return whether this chunk has run out of new actions."""
+        return self.index >= self.actions.shape[1]
+
+    def next_action(self) -> torch.Tensor | np.ndarray:
+        """Advance the cursor, repeating the final action if allowed by the caller."""
+        action = self.actions[:, min(self.index, self.actions.shape[1] - 1)]
+        self.index += 1
+        return action
+
+
 class RTCEnvWorker(EnvWorker):
     """Env worker that drives real-time-control evaluation.
 
@@ -171,6 +211,8 @@ class RTCEnvWorker(EnvWorker):
             if self.should_stop:
                 return None
             time.sleep(0.001)
+        if cooperative and self.should_stop:
+            return None
         return work.wait()
 
     def _copy_rtc_obs(self, obs):
@@ -234,8 +276,8 @@ class RTCEnvWorker(EnvWorker):
         env_output = EnvOutput(
             obs=extracted_obs,
             final_obs=final_obs,
-            env_infos={"restart_policy": True}
-            if isinstance(infos, dict) and np.any(infos.get("restart_policy", False))
+            env_infos={"restart_policy": infos["restart_policy"]}
+            if isinstance(infos, dict) and "restart_policy" in infos
             else None,
             transition=EnvTransition(
                 rewards=step_reward,
@@ -269,7 +311,11 @@ class RTCEnvWorker(EnvWorker):
             policy=self.model_cfg.get("policy_setup", None),
             wm_env_type=self.eval_assignment.cfg.get("wm_env_type", None),
         )
-        return self._maybe_rewrite_eval_chunk_gripper(chunk_actions)
+        actions = self._maybe_rewrite_eval_chunk_gripper(chunk_actions)
+        on_chunk = get_env_attr(self.eval_env_list[0], "on_action_chunk_begin")
+        if on_chunk is not None:
+            on_chunk()
+        return actions
 
     def _evaluate(
         self,
@@ -304,6 +350,7 @@ class RTCEnvWorker(EnvWorker):
 
         first_epoch = -1 if self.eval_assignment.cfg.get("warmup_policy", False) else 0
         env = self.eval_env_list[stage_id]
+        policy_observation = get_env_attr(env, "policy_observation")
         max_eval_steps = self.cfg.env.eval.max_steps_per_rollout_epoch
         if self.eval_rollout_epoch > 0:
             self._set_eval_budget(max_eval_steps)
@@ -322,166 +369,109 @@ class RTCEnvWorker(EnvWorker):
             )
             return self._wait_for_response(bootstrap, cooperative)
 
-        for eval_rollout_epoch in range(first_epoch, self.eval_rollout_epoch):
+        stop_on_exhaustion = rtc_cfg.get("stop_on_chunk_exhaustion", False)
+        for epoch in range(first_epoch, self.eval_rollout_epoch):
             if cooperative and self.should_stop:
                 return {}
-            if eval_rollout_epoch < 0:
-                extracted_obs = get_env_attr(env, "get_warmup_observation")()
-                infos = {}
-            else:
-                env.is_start = True
-                extracted_obs, infos = env.reset()
-                if self._eval_client is not None and np.any(
-                    infos.get("operator_truncated", False)
-                ):
+            if epoch < 0:
+                warmup = EnvOutput(obs=get_env_attr(env, "get_warmup_observation")())
+                if bootstrap_policy(warmup) is None:
                     return {}
-            env_output = EnvOutput(
-                obs=extracted_obs,
-                final_obs=(
-                    infos["final_observation"] if "final_observation" in infos else None
-                ),
-            )
-
-            chunk_id = 0
-            episode_step = 0
-            episode_success = False
-            episode_done = False
-            delay_buffer = deque([initial_delay_steps], maxlen=delay_buffer_size)
-
-            rtc_response = bootstrap_policy(env_output)
-            if rtc_response is None:
-                return {}
-            if eval_rollout_epoch < 0:
                 continue
-            current_chunk_actions = self._prepare_rtc_actions(rtc_response)
-            on_chunk = get_env_attr(env, "on_action_chunk_begin")
-            if on_chunk is not None:
-                on_chunk()
-            current_chunk_index = 0
-            current_chunk_len = current_chunk_actions.shape[1]
-            pending_rtc_response = None
-            request_start_step = 0
 
-            while episode_step < max_eval_steps:
+            env.is_start = True
+            obs, infos = env.reset()
+            if np.any(infos.get("operator_truncated", False)):
+                break
+            output = EnvOutput(obs=obs, final_obs=infos.get("final_observation"))
+            steps = 0
+            done = False
+            buffer = None
+            episode_success = False
+            pending = None
+            request_start = 0
+
+            while steps < max_eval_steps and not done:
                 if cooperative and self.should_stop:
                     return {}
-                if self.eval_chunk_pause_seconds > 0:
-                    step_start = time.time()
-
-                # A local mode change invalidates both queued actions and RTC history.
-                if env_output.env_infos and env_output.env_infos.get("restart_policy"):
-                    if pending_rtc_response is not None:
-                        if (
-                            self._wait_for_response(pending_rtc_response, cooperative)
-                            is None
-                        ):
-                            return {}
-                    delay_buffer.clear()
-                    delay_buffer.append(initial_delay_steps)
-                    rtc_response = bootstrap_policy(env_output)
-                    if rtc_response is None:
+                if buffer is None:
+                    # Drain the stale reply before reusing the transport for bootstrap.
+                    if (
+                        pending is not None
+                        and self._wait_for_response(pending, cooperative) is None
+                    ):
                         return {}
-                    current_chunk_actions = self._prepare_rtc_actions(rtc_response)
-                    if on_chunk is not None:
-                        on_chunk()
-                    current_chunk_index = chunk_id = 0
-                    current_chunk_len = current_chunk_actions.shape[1]
-                    pending_rtc_response = None
+                    pending = None
+                    response = bootstrap_policy(output)
+                    if response is None:
+                        return {}
+                    buffer = RTCActionBuffer(
+                        actions=self._prepare_rtc_actions(response),
+                        chunk_id=response.chunk_id,
+                        delays=deque([initial_delay_steps], maxlen=delay_buffer_size),
+                    )
 
-                if pending_rtc_response is not None and pending_rtc_response.done():
-                    rtc_response = pending_rtc_response.wait()
-                    observed_delay_steps = max(episode_step - request_start_step, 0)
-                    delay_buffer.append(observed_delay_steps)
-                    current_chunk_actions = self._prepare_rtc_actions(rtc_response)
-                    if on_chunk is not None:
-                        on_chunk()
-                    current_chunk_len = current_chunk_actions.shape[1]
-                    current_chunk_index = observed_delay_steps
-                    pending_rtc_response = None
-                    chunk_id = rtc_response.chunk_id
+                if self.eval_chunk_pause_seconds > 0:
+                    step_start = time.monotonic()
+                if pending is not None and pending.done():
+                    response = pending.wait()
+                    buffer.replace(
+                        self._prepare_rtc_actions(response),
+                        response.chunk_id,
+                        delay=steps - request_start,
+                    )
+                    pending = None
 
-                if current_chunk_index >= current_chunk_len and rtc_cfg.get(
-                    "stop_on_chunk_exhaustion", False
-                ):
+                if buffer.exhausted and stop_on_exhaustion:
                     # Repeating a velocity command would keep a mobile base moving.
                     if cooperative:
-                        get_env_attr(self.eval_env_list[stage_id], "request_stop")()
+                        get_env_attr(env, "request_stop")()
                     raise TimeoutError(
-                        f"RTC chunk {chunk_id} exhausted after {current_chunk_len} steps "
+                        f"RTC chunk {buffer.chunk_id} exhausted after {buffer.actions.shape[1]} steps "
                         "without a fresh action."
                     )
 
-                if (
-                    pending_rtc_response is None
-                    and current_chunk_index >= min_exec_horizon
-                ):
-                    predicted_delay_steps = int(max(delay_buffer))
-                    # Request the next chunk without blocking control execution.
-                    pending_rtc_response = self._submit_rtc(
+                if pending is None and buffer.index >= min_exec_horizon:
+                    obs = output.to_dict()["obs"]
+                    if policy_observation is not None:
+                        obs = policy_observation(obs)
+                    obs = self._eval_policy_obs_spec.apply(obs)
+                    pending = self._submit_rtc(
                         rollout_channel,
                         input_channel,
-                        RTCRequest(
-                            obs=self._copy_rtc_obs(
-                                self._eval_policy_obs_spec.apply(
-                                    env_output.to_dict()["obs"]
-                                )
-                            ),
-                            request_type="replan",
-                            executed_horizon=current_chunk_index,
-                            predicted_delay_steps=predicted_delay_steps,
-                            chunk_id=chunk_id + 1,
-                        ),
+                        buffer.replan_request(self._copy_rtc_obs(obs)),
                     )
-                    request_start_step = episode_step
+                    request_start = steps
 
-                action_index = current_chunk_index
-                if action_index >= current_chunk_len:
-                    action_index = current_chunk_len - 1
-
-                env_action = current_chunk_actions[:, action_index]
-                env_output, env_info = self._evaluate_rtc_action(env_action, stage_id)
-
-                for key, value in env_info.items():
+                output, info = self._evaluate_rtc_action(buffer.next_action(), stage_id)
+                for key, value in info.items():
                     eval_metrics[key].append(value)
-                episode_success = episode_success or self._success_from_info(env_info)
-
-                episode_step += 1
-                current_chunk_index += 1
-
-                episode_done = env_output.dones is not None and bool(
-                    env_output.dones.any()
-                )
+                episode_success = episode_success or self._success_from_info(info)
+                done = bool(output.dones.any())
+                if np.any((output.env_infos or {}).get("restart_policy", False)):
+                    buffer = None
+                else:
+                    steps += 1
 
                 if self.eval_chunk_pause_seconds > 0:
-                    step_elapsed = time.time() - step_start
-                    remaining = self.eval_chunk_pause_seconds - step_elapsed
+                    remaining = self.eval_chunk_pause_seconds - (
+                        time.monotonic() - step_start
+                    )
                     if remaining > 0:
                         time.sleep(remaining)
 
-                if episode_done:
-                    break
-
             if cooperative:
-                get_env_attr(self.eval_env_list[stage_id], "request_stop")()
-            if pending_rtc_response is not None:
-                if self._wait_for_response(pending_rtc_response, cooperative) is None:
-                    return {}
-                pending_rtc_response = None
+                get_env_attr(env, "request_stop")()
+            if (
+                pending is not None
+                and self._wait_for_response(pending, cooperative) is None
+            ):
+                return {}
 
-            if not episode_done:
-                existing_keys = set(eval_metrics.keys())
-                default_values = {
-                    "success_once": 0.0,
-                    "return": 0.0,
-                    "episode_len": float(episode_step),
-                    "reward": 0.0,
-                    "intervened_once": 0.0,
-                    "intervened_steps": 0.0,
-                    "success_no_intervened": 0.0,
-                }
-                for key in existing_keys:
-                    value = default_values.get(key, 0.0)
-                    eval_metrics[key].append(torch.tensor([value], dtype=torch.float32))
+            if not done:
+                for key, values in eval_metrics.items():
+                    value = steps if key == "episode_len" else 0
+                    values.append(torch.tensor([value], dtype=torch.float32))
             self.finish_rollout(mode="eval")
             if stop_eval_on_success and episode_success:
                 break
@@ -491,13 +481,4 @@ class RTCEnvWorker(EnvWorker):
                 rollout_channel, RTCRequest(obs={}, request_type="stop")
             )
 
-        for stage_id in range(self.stage_num):
-            if self.eval_enable_offload and hasattr(
-                self.eval_env_list[stage_id], "offload"
-            ):
-                self.eval_env_list[stage_id].offload()
-
-        for key, value in eval_metrics.items():
-            eval_metrics[key] = torch.cat(value, dim=0).contiguous().cpu()
-
-        return {**eval_metrics, **self.eval_assignment.scoped(eval_metrics)}
+        return self._eval_results(eval_metrics)

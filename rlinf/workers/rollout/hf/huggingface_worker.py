@@ -1909,7 +1909,15 @@ class MultiStepRolloutWorker(Worker):
                                 batch_size=self.eval_batch_size,
                                 peer_ranks=group,
                             )
-                            for rank in group:
+                            for rank, shard in zip(group, shards):
+                                # Reserve the final receive for the explicit end marker.
+                                # An interrupted last chunk may need another prediction.
+                                if shard.get("eval_until_done"):
+                                    epoch = self.eval_layout.spec_of_rank(
+                                        rank
+                                    ).chunk_steps(self.model_cfg.num_action_chunks)
+                                    if (left[rank] - 1) % epoch == 0:
+                                        continue
                                 left[rank] -= 1
         finally:
             if self.enable_offload:

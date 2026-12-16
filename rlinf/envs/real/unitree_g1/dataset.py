@@ -38,7 +38,7 @@ from rlinf.robotics.parts.arms.unitree_g1 import (
 from rlinf.scheduler import WorkerInfo
 
 from .action_codec import decode_action
-from .joint import CONTROL_HZ, G1PolicyEnv, Observation, _signals
+from .joint import CONTROL_HZ, G1PolicyEnv, Observation
 
 if TYPE_CHECKING:
     from rlinf.envs.visualization import Dashboard
@@ -158,6 +158,8 @@ class G1DatasetJointEnv(G1PolicyEnv):
         )
 
     def _preview(self, ui: Dashboard) -> None:
+        from .dashboard import label_dashboard
+
         self._dashboard = ui
         ui.update(
             title="G1 关节策略调试台",
@@ -169,7 +171,7 @@ class G1DatasetJointEnv(G1PolicyEnv):
             server="RLinf Rollout",
             trace_path=str(self.output_dir / "trace.npz"),
         )
-        self._label_dashboard(ui)
+        label_dashboard(ui)
         self._publish(ui, {}, {}, 0.0, executed=False)
 
     def _publish(
@@ -181,6 +183,8 @@ class G1DatasetJointEnv(G1PolicyEnv):
         *,
         executed: bool,
     ) -> None:
+        from .dashboard import signals
+
         images = {
             field.removeprefix("observation.images."): self._sample[
                 f"observation.images.{name}"
@@ -188,9 +192,9 @@ class G1DatasetJointEnv(G1PolicyEnv):
             for name, field in CAMERAS.items()
         }
         ui.telemetry.publish(
-            _signals("input", self._sample)
-            | _signals("live", measured)
-            | _signals("command", targets),
+            signals("input", self._sample)
+            | signals("live", measured)
+            | signals("command", targets),
             images,
             elapsed=elapsed,
             executed=executed,

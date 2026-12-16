@@ -7862,6 +7862,8 @@ def test_dashboard_serves_local_assets_and_isolates_commands():
         for path in ("/", "/app.css", "/app.js"):
             assert requests.get(ui.url + path, timeout=2).ok
         url = ui.url + "/api/command"
+        stale = {"command": "start", "run_id": other.status()["run_id"]}
+        assert requests.post(url, json=stale, timeout=2).status_code == 409
         assert (
             requests.post(url, json={"command": "pause"}, timeout=2).status_code == 409
         )
@@ -7882,6 +7884,50 @@ def test_dashboard_serves_local_assets_and_isolates_commands():
         port = int(ui.url.rsplit(":", 1)[1])
     with closing(Dashboard(port)) as fresh:
         assert fresh.status()["steps"] == 0
+
+
+def test_dashboard_ignores_failed_confirmation_from_previous_run():
+    import shutil
+
+    from rlinf.envs.visualization import Dashboard
+    from rlinf.envs.visualization.execution import ExecutionPermit
+
+    playwright = pytest.importorskip("playwright.sync_api")
+    with closing(Dashboard(0)) as ui, playwright.sync_playwright() as api:
+        ui.execution = ExecutionPermit(0.5, lambda: None)
+        ui.update(
+            phase="running",
+            instruction="Test",
+            instruction_revision=0,
+            preview_revision=0,
+            inferences=1,
+        )
+        browser = api.chromium.launch(executable_path=shutil.which("google-chrome"))
+        page = browser.new_page()
+        pending = []
+        commands = []
+
+        def intercept(route):
+            command = route.request.post_data_json["command"]
+            commands.append(command)
+            if command == "confirm":
+                pending.append(route)
+            else:
+                route.continue_()
+
+        page.route("**/api/execution", intercept)
+        page.goto(ui.url)
+        page.click("#enable")
+        page.check("#checkedRobot")
+        with page.expect_request("**/api/execution"):
+            page.click("#confirm")
+        ui.update(run_id="next", title="Next episode")
+        playwright.expect(page).to_have_title("Next episode")
+        pending.pop().fulfill(status=409)
+        ui.update(title="Ready")
+        playwright.expect(page).to_have_title("Ready")
+        assert commands == ["prepare", "confirm"]
+        browser.close()
 
 
 @pytest.fixture
@@ -8096,6 +8142,16 @@ def test_g1_observe_only_dashboard(g1_bench, monkeypatch, end):
                 ).raise_for_status()
 
             assert not reset.done() and ui.status()["prediction_only"]
+            assert not ui.status()["can_initialize"]
+            assert (
+                requests.post(
+                    ui.url + "/api/execution",
+                    json={"command": "prepare_pose", "run_id": ui.status()["run_id"]},
+                    headers={"Origin": ui.url},
+                    timeout=2,
+                ).status_code
+                == 409
+            )
             _apply_g1_instruction(ui, "   ", code=409)
             _apply_g1_instruction(ui, "x" * 513, code=409)
             _apply_g1_instruction(ui, "  Clean the plates.  ")
@@ -8135,7 +8191,22 @@ def test_g1_observe_only_dashboard(g1_bench, monkeypatch, end):
                 command("exit")
                 assert final.result(timeout=2)[3].all()
             else:
+                run_id = ui.status()["run_id"]
                 command("stop")
+                stopped = pool.submit(env.chunk_step, actions)
+                assert _wait_until(lambda: ui.status()["phase"] == "ready")
+                assert not stopped.done()
+                assert (
+                    requests.get(ui.url + "/api/status", timeout=2).json()["run_id"]
+                    == run_id
+                )
+                g1_bench.emit(3)
+                command("start")
+                resumed = stopped.result(timeout=2)
+                assert resumed[-1][-1]["restart_policy"].all()
+                assert not resumed[3].any()
+                assert resumed[0][-1]["states"][0, 0] == 18
+                command("exit")
                 assert env.chunk_step(actions)[3].all()
         finally:
             env.request_stop()
@@ -8144,29 +8215,179 @@ def test_g1_observe_only_dashboard(g1_bench, monkeypatch, end):
     assert g1_bench.fsm_history == [802]
 
 
-@pytest.mark.parametrize("rtc", [False, True])
-def test_g1_exit_before_start_does_not_submit_observation(monkeypatch, rtc):
-    import requests
-
-    from rlinf.envs.real import RealWorldEnv
+def _g1_eval_worker(cfg, rtc):
     from rlinf.workers.env.env_worker import EnvWorker
     from rlinf.workers.env.rtc_env_worker import RTCEnvWorker
+
+    cfg.runner.rtc.enabled = rtc
+    worker = object.__new__(RTCEnvWorker if rtc else EnvWorker)
+    worker.cfg = cfg
+    worker.model_cfg = cfg.rollout.model
+    worker.eval_assignment = SimpleNamespace(
+        cfg=cfg.env.eval, name=None, scoped=lambda _: {}
+    )
+    worker.stage_num = worker.eval_rollout_epoch = worker.eval_num_envs_per_stage = 1
+    worker.eval_prev_done = [None]
+    worker.n_eval_chunk_steps = (
+        cfg.env.eval.max_steps_per_rollout_epoch // worker.model_cfg.num_action_chunks
+    )
+    worker.eval_chunk_pause_seconds = 0
+    worker.eval_enable_offload = False
+    worker.enable_prefix = False
+    worker.use_external_reward_model = False
+    return worker
+
+
+@pytest.mark.parametrize("mode", ["session", "rtc", "channel", "proxy"])
+def test_g1_restart_preserves_budget_and_recorded_actions(monkeypatch, tmp_path, mode):
+    import asyncio
+
+    import requests
+
+    from rlinf.data.schema.embodied_types import RTCActionResponse
+    from rlinf.envs.real import RealWorldEnv
+    from rlinf.envs.wrappers.collect_episode import CollectEpisode
 
     cfg = _g1_eval_cfg(monkeypatch)
     cfg.env.eval.warmup_policy = False
     cfg.env.eval.override_cfg.is_dummy = True
     cfg.env.eval.override_cfg.observe_only = True
     cfg.env.eval.override_cfg.dashboard_port = 0
-    worker = object.__new__(RTCEnvWorker if rtc else EnvWorker)
-    worker.cfg = cfg
-    worker.model_cfg = cfg.rollout.model
-    worker.eval_assignment = SimpleNamespace(cfg=cfg.env.eval)
-    worker.stage_num = worker.eval_rollout_epoch = worker.eval_num_envs_per_stage = 1
-    worker.eval_prev_done = [None]
-    worker.n_eval_chunk_steps = 2
-    worker._eval_client = SimpleNamespace(
-        submit=lambda _: pytest.fail("unexpected inference")
-    )
+    chunk_size = cfg.rollout.model.num_action_chunks
+    budget = 2 * chunk_size
+    cfg.env.eval.max_steps_per_rollout_epoch = budget
+    cfg.env.eval.max_episode_steps = None
+    rtc = mode == "rtc"
+    worker = _g1_eval_worker(cfg, rtc)
+    base = RealWorldEnv(cfg.env.eval, 1, 0, 1, None)
+
+    def dashboard():
+        return base.env.envs[0].get_wrapper_attr("dashboard")
+
+    tasks = [
+        cfg.env.eval.override_cfg.task_description,
+        "First instruction",
+        "Second instruction",
+    ]
+
+    def submit(request):
+        obs = request.obs if rtc else request["obs"]
+        task = obs["task_descriptions"][0]
+        actions = torch.full((1, chunk_size, 40), float(tasks.index(task)))
+        response = (
+            RTCActionResponse(actions=actions, chunk_id=request.chunk_id)
+            if rtc
+            else actions
+        )
+        return SimpleNamespace(done=lambda: True, wait=lambda: response)
+
+    if mode == "channel":
+        worker.env_decoupled_mode = False
+        worker.eval_batch_size = 1
+        messages = []
+
+        def send(*, data, **kwargs):
+            messages.append(data)
+
+        worker.send_to = send
+        worker.recv_from = lambda **kwargs: submit(messages[-1])
+    elif mode == "proxy":
+
+        async def embodied_eval(obs, *, stage_id, reset):
+            assert stage_id == 0
+            assert reset == (obs["task_descriptions"][0] != tasks[1])
+            return submit({"obs": obs}).wait()
+
+        worker._session_proxy = SimpleNamespace(embodied_eval=embodied_eval)
+    else:
+        worker._eval_client = SimpleNamespace(submit=submit)
+    with (
+        ThreadPoolExecutor(1) as pool,
+        closing(CollectEpisode(base, save_dir=str(tmp_path))) as env,
+    ):
+        worker.eval_env_list = [env]
+        try:
+            if mode == "proxy":
+                future = pool.submit(asyncio.run, worker._evaluate_with_proxy())
+            else:
+                future = pool.submit(worker._evaluate, None, None, cooperative=True)
+            assert _wait_until(
+                lambda: dashboard() is not None
+                and dashboard().status()["phase"] == "ready"
+            )
+            ui = dashboard()
+
+            def command(name):
+                requests.post(
+                    ui.url + "/api/command", json={"command": name}, timeout=2
+                ).raise_for_status()
+
+            command("start")
+            assert _wait_until(lambda: ui.status()["steps"] >= 2)
+            _apply_g1_instruction(ui, tasks[1])
+            assert _wait_until(lambda: ui.status()["steps"] >= chunk_size + 2)
+            command("pause")
+            assert _wait_until(lambda: ui.status()["phase"] == "paused")
+            _apply_g1_instruction(ui, tasks[2])
+            command("start")
+            assert _wait_until(lambda: ui.status()["phase"] == "completed")
+            assert ui.status()["steps"] == budget
+            command("exit")
+            assert future.result(timeout=3)["episode_len"].item() == budget
+        finally:
+            base.request_stop()
+
+    if mode == "channel":
+        assert all(message["eval_until_done"] for message in messages)
+        assert [message.get("eval_epoch_done", False) for message in messages] == [
+            False,
+            False,
+            False,
+            True,
+        ]
+    (path,) = tmp_path.rglob("*.pkl")
+    with path.open("rb") as f:
+        episode = pickle.load(f)
+    assert episode["step"] == len(episode["actions"]) == budget
+    assert len(episode["observations"]) == budget + 1
+    assert episode["truncated"][-1]
+    values = [action[0] for action in episode["actions"]]
+    assert set(values) == {0, 1, 2}
+    if not rtc:
+        assert values[:chunk_size] == [0] * chunk_size
+        assert values[chunk_size] == 1
+    assert [obs["task_descriptions"] for obs in episode["observations"][:-1]] == [
+        tasks[int(value)] for value in values
+    ]
+
+
+@pytest.mark.parametrize("rtc", [False, True])
+@pytest.mark.parametrize("session", [False, True])
+def test_g1_exit_before_start_does_not_request_inference(monkeypatch, rtc, session):
+    import requests
+
+    from rlinf.envs.real import RealWorldEnv
+
+    cfg = _g1_eval_cfg(monkeypatch)
+    cfg.env.eval.warmup_policy = False
+    cfg.env.eval.override_cfg.is_dummy = True
+    cfg.env.eval.override_cfg.observe_only = True
+    cfg.env.eval.override_cfg.dashboard_port = 0
+    worker = _g1_eval_worker(cfg, rtc)
+    worker.eval_rollout_epoch = 2
+    sent = []
+    if session:
+        worker._eval_client = SimpleNamespace(
+            submit=lambda _: pytest.fail("unexpected inference")
+        )
+    else:
+        cfg.cluster.num_nodes = 1
+        worker.env_decoupled_mode = False
+        worker.send_to = lambda **kw: sent.append(kw["data"].get("eval_epoch_done"))
+        worker.send_rtc_request = lambda _, request: sent.append(request.request_type)
+        worker.recv_from = worker.recv_rtc_response = lambda *args, **kw: pytest.fail(
+            "Exit before Start must not wait for actions"
+        )
     with (
         ThreadPoolExecutor(1) as pool,
         closing(RealWorldEnv(cfg.env.eval, 1, 0, 1, None)) as env,
@@ -8189,10 +8410,18 @@ def test_g1_exit_before_start_does_not_submit_observation(monkeypatch, rtc):
             )
             if future.done():
                 pytest.fail(f"Session ended before operator input: {future.result()}")
+            assert (
+                dashboard().status()["total_steps"]
+                == cfg.env.eval.max_steps_per_rollout_epoch
+            )
             requests.post(
                 dashboard().url + "/api/command", json={"command": "exit"}, timeout=2
             ).raise_for_status()
             assert future.result(timeout=2) == {}
+            if session:
+                assert not sent
+            else:
+                assert sent == (["stop"] if rtc else [True, True])
         finally:
             env.request_stop()
 
@@ -8257,7 +8486,216 @@ def test_g1_dashboard_cli_controls_only_the_selected_robot(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "interrupt", ["pause", "disable", "timeout", "exit", "during_ik", "disconnect"]
+    "end",
+    [
+        "complete",
+        "pause",
+        "expired",
+        "disconnect",
+        "ik",
+        "no_page",
+        "hold_timeout",
+        "hold_feedback",
+    ],
+)
+def test_g1_dashboard_initial_pose_is_separate_from_inference(
+    g1_bench, monkeypatch, end
+):
+    import requests
+
+    from rlinf.envs.real import RealWorldEnv
+    from rlinf.robotics import G1RobotConfig
+
+    monkeypatch.setenv("RLINF_G1_LOCAL_DASHBOARD", "1")
+    cfg = _g1_eval_cfg(monkeypatch).env.eval
+    cfg.override_cfg.dashboard_port = 0
+    worker = SimpleNamespace(hardware_infos=[_robot_info(G1RobotConfig(0))])
+    connected = True
+
+    def probe():
+        if not connected:
+            raise ConnectionError("simulated network loss")
+
+    with (
+        ThreadPoolExecutor(1) as pool,
+        closing(RealWorldEnv(cfg, 1, 0, 1, worker)) as env,
+    ):
+        env.bind_session_probe(probe)
+        try:
+            reset = pool.submit(env.reset)
+
+            def dashboard():
+                return env.env.envs[0].get_wrapper_attr("dashboard")
+
+            assert _wait_until(
+                lambda: dashboard() is not None
+                and dashboard().status()["phase"] == "ready"
+            )
+            ui = dashboard()
+
+            def post(command, key="", *, code=202, hold=True):
+                path = (
+                    "/api/command"
+                    if command in ("start", "pause", "stop", "exit")
+                    else "/api/execution"
+                )
+                response = requests.post(
+                    ui.url + path,
+                    json={
+                        "command": command,
+                        "key": key,
+                        "run_id": ui.status()["run_id"],
+                        "revision": ui.status()["instruction_revision"],
+                        "hold_after_initialization": hold,
+                    },
+                    headers={"Origin": ui.url},
+                    timeout=2,
+                )
+                assert response.status_code == code
+                return response.json()
+
+            assert ui.status()["can_initialize"]
+            assert ui.status()["can_edit_instruction"]
+            assert not ui.status()["can_enable"]
+            post("prepare_pose", hold=False, code=409)
+            challenge = post("prepare_pose")["challenge"]
+            post("confirm", challenge, code=409)
+            assert not g1_bench.sent
+            token = post("confirm_pose", challenge)["token"]
+            assert not ui.status()["can_initialize"]
+            assert not ui.status()["can_edit_instruction"]
+            post("start", code=409)
+            post("confirm_pose", challenge, code=409)
+            assert not g1_bench.sent
+            if end == "ik":
+                g1_bench.failure = "ik"
+            if end != "no_page":
+                post("heartbeat", token)
+            if end == "ik":
+                assert _wait_until(lambda: ui.status()["phase"] == "completed")
+                assert not g1_bench.sent
+                post("start", code=409)
+                post("exit")
+                return
+            if end in ("complete", "hold_timeout", "hold_feedback"):
+                deadline = time.monotonic() + 10
+                while ui.status()["phase"] == "initializing":
+                    assert time.monotonic() < deadline
+                    post("heartbeat", token)
+                    time.sleep(0.1)
+                assert ui.status()["execution"] == "holding"
+                assert len(g1_bench.pose_inputs) == 151
+                if end in ("hold_timeout", "hold_feedback"):
+                    if end == "hold_feedback":
+                        g1_bench.failure = "camera"
+                    assert g1_bench.stopped.wait(2)
+                    assert ui.status()["execution"] == "preview"
+                    post("heartbeat", token, code=409)
+                    before = len(g1_bench.sent)
+                    time.sleep(0.12)
+                    assert len(g1_bench.sent) == before
+                    return
+                left = np.stack([pair[0] for pair in g1_bench.pose_inputs])
+                np.testing.assert_allclose(left[0, :3], 0)
+                np.testing.assert_allclose(left[-1, :3], [-0.21, 0.77, 0.24])
+                np.testing.assert_allclose(left[75, :3], left[-1, :3] / 2)
+                while ui.status()["phase"] == "settling":
+                    assert time.monotonic() < deadline
+                    post("heartbeat", token)
+                    time.sleep(0.1)
+                assert len(g1_bench.sent) > 151
+                for cmd in g1_bench.sent:
+                    np.testing.assert_array_equal(cmd["action.left_gripper"], [4.2])
+                    np.testing.assert_array_equal(cmd["action.right_gripper"], [4.2])
+                    np.testing.assert_allclose(cmd["action.tau"], np.full(14, 0.15))
+                assert all(not np.any(cmd["action.pivot"][:3]) for cmd in g1_bench.sent)
+                assert not reset.done() and ui.status()["phase"] == "ready"
+                assert not ui.status()["prediction_only"]
+                post("prepare_pose", code=409)
+                post("start")
+                reset.result(timeout=2)
+                actions = np.ones((1, 2, 40), dtype=np.float32)
+                for _ in range(12):
+                    before = len(g1_bench.sent)
+                    post("heartbeat", token)
+                    time.sleep(0.1)
+                    assert len(g1_bench.sent) > before
+                env.chunk_step(actions)
+                assert not g1_bench.inputs
+                post("prepare", code=409)
+                assert ui.status()["can_enable"]
+                stale = post("prepare", token)["challenge"]
+                post("stop")
+                stopped = pool.submit(env.chunk_step, actions)
+                assert _wait_until(lambda: ui.status()["phase"] == "ready")
+                assert ui.status()["execution"] == "holding"
+                assert not ui.status()["can_enable"]
+                post("heartbeat", token)
+                post("start")
+                assert stopped.result(timeout=2)[-1][-1]["restart_policy"].all()
+                env.chunk_step(actions)
+                assert ui.status()["can_enable"]
+                post("confirm", stale, code=409)
+                switch = post("prepare", token)["challenge"]
+                post("confirm", switch)
+                assert ui.status()["execution"] == "handoff"
+                assert env.chunk_step(actions)[-1][-1]["restart_policy"].all()
+                before = len(g1_bench.sent)
+                post("heartbeat", token)
+                time.sleep(0.12)
+                assert len(g1_bench.sent) > before
+                assert not g1_bench.stopped.is_set()
+                assert all(cmd is g1_bench.sent[150] for cmd in g1_bench.sent[151:])
+                env.chunk_step(actions * 2)
+                assert ui.status()["execution"] == "active"
+                assert len(g1_bench.inputs) == 2
+                before = len(g1_bench.sent)
+                time.sleep(0.12)
+                assert len(g1_bench.sent) == before
+                post("disable")
+                assert ui.status()["execution"] == "preview"
+                return
+            elif end != "no_page":
+                assert _wait_until(lambda: len(g1_bench.sent) >= 2)
+                if end == "pause":
+                    post("pause")
+                elif end == "disconnect":
+                    connected = False
+                    post("heartbeat", token, code=409)
+            assert _wait_until(lambda: ui.status()["phase"] == "ready")
+            if end == "no_page":
+                assert not g1_bench.sent
+            elif end != "complete":
+                assert 0 < len(g1_bench.sent) < 151
+            assert not reset.done() and not ui.status()["inferences"]
+            assert ui.status()["execution"] == "preview"
+            post("heartbeat", token, code=409)
+            post("confirm_pose", challenge, code=409)
+            before = len(g1_bench.sent)
+            g1_bench.emit(0)
+            post("start")
+            reset.result(timeout=2)
+            post("prepare_pose", code=409)
+            env.chunk_step(np.ones((1, 2, 40), dtype=np.float32))
+            assert len(g1_bench.sent) == before
+        finally:
+            env.request_stop()
+
+
+@pytest.mark.parametrize(
+    "interrupt",
+    [
+        "pause",
+        "disable",
+        "timeout",
+        "exit",
+        "during_ik",
+        "worker_stop_during_ik",
+        "disconnect",
+        "return_pose",
+        "stop_and_return",
+        "cancel_return",
+    ],
 )
 def test_g1_local_execution_requires_fresh_confirmation_and_prediction(
     g1_bench, monkeypatch, interrupt
@@ -8327,7 +8765,8 @@ def test_g1_local_execution_requires_fresh_confirmation_and_prediction(
             permission("prepare", code=409)
             changed = env.chunk_step(actions)
             assert changed[0][-1]["task_descriptions"] == ["Check the plates."]
-            assert changed[-1][-1]["restart_policy"].all()
+            assert len(changed[0]) == actions.shape[1]
+            assert "restart_policy" not in changed[-1][-1]
             permission("prepare", code=409)
             env.chunk_step(actions)
             permission("confirm", stale, code=409)
@@ -8352,28 +8791,86 @@ def test_g1_local_execution_requires_fresh_confirmation_and_prediction(
             assert len(env.chunk_step(actions)[0]) == 1
             assert not g1_bench.sent
             permission("heartbeat", token)
-            if interrupt == "during_ik":
+            if interrupt in ("during_ik", "worker_stop_during_ik"):
                 from g1_deploy.joint import kinematics
+
+                execution_before_write = []
 
                 def cancel_before_write(*args, **kwargs):
                     solution = g1_bench.solve(*args, **kwargs)
-                    permission("disable")
+                    if interrupt == "worker_stop_during_ik":
+                        env.request_stop()
+                    else:
+                        permission("disable")
+                    execution_before_write.append(ui.status()["execution"])
                     return solution
 
                 monkeypatch.setattr(
                     kinematics, "xyzrpy_action_to_all_actions", cancel_before_write
                 )
                 env.chunk_step(actions)
+                assert execution_before_write == ["preview"]
                 assert not g1_bench.sent
+                permission("heartbeat", token, code=409)
                 return
             env.chunk_step(actions * 2)
             assert ui.status()["execution"] == "active"
+            assert ui.status()["can_return"]
+            assert not ui.status()["can_enable"]
             _apply_g1_instruction(ui, "Another instruction", code=409)
             assert not ui.status()["prediction_only"]
             assert len(g1_bench.sent) == 2
+            for sent in g1_bench.sent:
+                np.testing.assert_allclose(
+                    sent["action.pivot"], [2, 2, 2, 0, 0.15, 0, 2]
+                )
             np.testing.assert_array_equal(
                 g1_bench.inputs[0][0]["action.left_ee_rpy"], np.full(6, 2)
             )
+            if interrupt in ("return_pose", "stop_and_return", "cancel_return"):
+                run_id = ui.status()["run_id"]
+                permission("return_pose", "wrong", code=409)
+                action = "return_pose" if interrupt == "cancel_return" else interrupt
+                returning = permission(action, token)["token"]
+                assert returning != token
+                permission("heartbeat", token, code=409)
+                permission("heartbeat", returning)
+                result = pool.submit(env.chunk_step, actions * 3)
+                if interrupt == "cancel_return":
+                    assert _wait_until(lambda: len(g1_bench.pose_inputs) > 1)
+                    command("pause")
+                    assert result.result(timeout=2)[-1][-1]["restart_policy"].all()
+                    assert ui.status()["execution"] == "preview"
+                    assert g1_bench.stopped.wait(1)
+                    return
+                deadline = time.monotonic() + 12
+                while ui.status()["phase"] in ("returning", "settling"):
+                    assert time.monotonic() < deadline
+                    permission("heartbeat", returning)
+                    time.sleep(0.1)
+                assert ui.status()["run_id"] == run_id
+                assert ui.status()["execution"] == "holding"
+                assert len(g1_bench.pose_inputs) == 151
+                assert len(g1_bench.inputs) == 2
+                for cmd in g1_bench.sent[2:]:
+                    np.testing.assert_array_equal(cmd["action.left_gripper"], [4.2])
+                    np.testing.assert_array_equal(cmd["action.right_gripper"], [4.2])
+                    np.testing.assert_allclose(cmd["action.tau"], np.full(14, 0.15))
+                    assert not np.any(cmd["action.pivot"][:3])
+                if interrupt == "stop_and_return":
+                    assert ui.status()["phase"] == "ready" and not result.done()
+                    command("start")
+                resumed = result.result(timeout=2)
+                assert resumed[-1][-1]["restart_policy"].all()
+                assert not resumed[3].any() and ui.status()["phase"] == "running"
+                permission("heartbeat", returning)
+                before = len(g1_bench.sent)
+                env.chunk_step(actions)
+                assert _wait_until(lambda: len(g1_bench.sent) > before)
+                assert len(g1_bench.inputs) == 2
+                permission("disable")
+                assert g1_bench.stopped.wait(1)
+                return
             if interrupt == "pause":
                 command("pause")
                 paused = pool.submit(env.chunk_step, actions)
@@ -8403,27 +8900,22 @@ def test_g1_local_execution_requires_fresh_confirmation_and_prediction(
 
 
 @pytest.mark.parametrize("change", ["instruction", "authorize"])
-def test_g1_rtc_discards_outstanding_replan(g1_bench, monkeypatch, change):
+def test_g1_rtc_instruction_and_authorization_during_replan(
+    g1_bench, monkeypatch, change, tmp_path
+):
     import requests
 
     from rlinf.data.schema.embodied_types import RTCActionResponse
     from rlinf.envs.real import RealWorldEnv
+    from rlinf.envs.wrappers.collect_episode import CollectEpisode
     from rlinf.robotics import G1RobotConfig
-    from rlinf.workers.env.rtc_env_worker import RTCEnvWorker
 
     monkeypatch.setenv("RLINF_G1_LOCAL_DASHBOARD", "1")
     cfg = _g1_eval_cfg(monkeypatch)
     cfg.env.eval.warmup_policy = False
     cfg.env.eval.override_cfg.dashboard_port = 0
-    cfg.runner.rtc.enabled = True
     cfg.runner.rtc.min_exec_horizon = 1
-    worker = object.__new__(RTCEnvWorker)
-    worker.cfg = cfg
-    worker.model_cfg = cfg.rollout.model
-    worker.eval_assignment = SimpleNamespace(cfg=cfg.env.eval, scoped=lambda _: {})
-    worker.stage_num = worker.eval_rollout_epoch = 1
-    worker.eval_chunk_pause_seconds = 0
-    worker.eval_enable_offload = False
+    worker = _g1_eval_worker(cfg, rtc=True)
     history = []
 
     def dashboard():
@@ -8432,6 +8924,12 @@ def test_g1_rtc_discards_outstanding_replan(g1_bench, monkeypatch, change):
     def submit(request):
         history.append(request.request_type)
         i = len(history)
+        if change == "authorize":
+            assert request.chunk_id == request.executed_horizon == (i - 1) % 2
+        else:
+            assert request.chunk_id == i - 1
+            assert request.executed_horizon == int(i > 1)
+        assert request.predicted_delay_steps == cfg.runner.rtc.initial_delay_steps
         ui = dashboard()
         expected = (
             "New instruction"
@@ -8471,11 +8969,12 @@ def test_g1_rtc_discards_outstanding_replan(g1_bench, monkeypatch, change):
 
     worker._eval_client = SimpleNamespace(submit=submit)
     info = SimpleNamespace(hardware_infos=[_robot_info(G1RobotConfig(0))])
+    env = RealWorldEnv(cfg.env.eval, 1, 0, 1, info)
     with (
         ThreadPoolExecutor(1) as pool,
-        closing(RealWorldEnv(cfg.env.eval, 1, 0, 1, info)) as env,
+        closing(CollectEpisode(env, save_dir=str(tmp_path))) as recorder,
     ):
-        worker.eval_env_list = [env]
+        worker.eval_env_list = [recorder]
         env.bind_session_probe(lambda: None)
         try:
             future = pool.submit(worker._evaluate, None, None)
@@ -8487,15 +8986,29 @@ def test_g1_rtc_discards_outstanding_replan(g1_bench, monkeypatch, change):
             requests.post(
                 dashboard().url + "/api/command", json={"command": "start"}, timeout=2
             ).raise_for_status()
-            future.result(timeout=4)
-            assert history == ["bootstrap", "replan", "bootstrap", "replan"]
+            length = future.result(timeout=4)["episode_len"].item()
             if change == "authorize":
+                assert length == 2
+                assert history == ["bootstrap", "replan", "bootstrap", "replan"]
                 assert len(g1_bench.sent) == 1
                 assert g1_bench.sent[0]["action.left_ee_rpy"][0] == 3
             else:
+                assert length == 3
+                assert history == ["bootstrap", "replan", "replan", "replan"]
                 assert not g1_bench.sent
         finally:
             env.request_stop()
+
+    with next(tmp_path.rglob("*.pkl")).open("rb") as f:
+        episode = pickle.load(f)
+    expected = [1, 3] if change == "authorize" else [1, 1, 2]
+    assert [action[0] for action in episode["actions"]] == expected
+    assert all(
+        obs["task_descriptions"] == "First instruction"
+        for obs in episode["observations"][:-1]
+    )
+    assert episode["truncated"][-1]
+    assert episode["infos"][-1]["operator_truncated"]
 
 
 def test_g1_observe_only_rejects_writable_config():
@@ -8547,6 +9060,7 @@ def test_g1_realworld_eval_records_wbc_chunk_and_ordered_views(
             np.testing.assert_array_equal(
                 targets["action.pivot"], actions[0, index, 33:]
             )
+            assert not live["fixed_waist"]
             np.testing.assert_array_equal(
                 live["current_lr_arm_q"], [index] * 7 + [3] * 7
             )
@@ -8641,6 +9155,71 @@ def test_g1_command_period_includes_ik_and_restarts_after_stalls(
         assert intervals[7] >= period - 0.001 - 1e-9
 
 
+def test_g1_ik_optimizes_waist_from_feedback_and_ignores_predicted_angles():
+    """Use the installed Mink solver without opening DDS or cameras."""
+    ik = pytest.importorskip("g1_deploy.joint.ik").WBC_IK
+    from g1_deploy.joint.kinematics import FIXED_PIVOT
+
+    from rlinf.robotics.parts.arms.unitree_g1 import INITIAL_ARM_Q, solve_g1_action
+
+    arms = np.array(INITIAL_ARM_Q)
+    lower = np.r_[np.zeros(12), FIXED_PIVOT[[3, 5, 4]]]
+    state = {
+        "observation.state.live_lower_body": lower,
+        "observation.state.left_arm": arms[:7],
+        "observation.state.right_arm": arms[7:],
+        "observation.state.left_arm_dq": np.zeros(7),
+        "observation.state.right_arm_dq": np.zeros(7),
+    }
+    left, right = ik.solve_fk_base(arms, lower)
+    action = {
+        "action.left_ee_rpy": left,
+        "action.right_ee_rpy": right,
+        "action.left_gripper": np.array([1.5]),
+        "action.right_gripper": np.array([2.5]),
+        "action.pivot": np.array([0.1, 0, 0, 1.2, -0.4, 0.3, 0.74]),
+    }
+    try:
+        ik.reset(arms)
+        initial = solve_g1_action(action, state, fixed_waist=True)
+        q = np.r_[initial["action.left_arm"], initial["action.right_arm"]]
+        np.testing.assert_allclose(initial["action.pivot"][3:6], FIXED_PIVOT[3:6])
+        np.testing.assert_allclose(initial["action.tau"], ik.gravity(q, lower[12:]))
+
+        left[0] += 0.23
+        right[0] += 0.23
+        ik.reset(arms)
+        first = solve_g1_action(action, state)
+        np.testing.assert_array_equal(action["action.pivot"][3:6], [1.2, -0.4, 0.3])
+        action["action.pivot"][3:6] = [-1.5, 0.5, -0.4]
+        ik.reset(arms)
+        second = solve_g1_action(action, state)
+        for key in ("pivot", "left_arm", "right_arm", "tau"):
+            np.testing.assert_allclose(first[f"action.{key}"], second[f"action.{key}"])
+        pivot = second["action.pivot"]
+        np.testing.assert_allclose(pivot[[0, 1, 2, 6]], [0.1, 0, 0, 0.74])
+        q = np.r_[second["action.left_arm"], second["action.right_arm"]]
+        waist = pivot[[3, 5, 4]]
+        np.testing.assert_allclose(
+            second["action.tau"], ik.gravity(q, waist), atol=1e-6
+        )
+
+        ik.reset(arms)
+        fixed = solve_g1_action(
+            {k: v for k, v in action.items() if k != "action.pivot"}, state
+        )
+        fixed_q = np.r_[fixed["action.left_arm"], fixed["action.right_arm"]]
+        np.testing.assert_array_equal(fixed["action.pivot"], FIXED_PIVOT)
+        target_xyz = np.array([left[:3], right[:3]])
+        assisted = np.array(ik.solve_fk_base(q, np.r_[lower[:12], waist]))
+        arms_only = np.array(ik.solve_fk_base(fixed_q, lower))
+        assert np.linalg.norm(assisted[:, :3] - target_xyz) < np.linalg.norm(
+            arms_only[:, :3] - target_xyz
+        )
+    finally:
+        ik.reset()
+
+
 @pytest.mark.parametrize(("width", "pivot"), [(14, True), (21, True), (40, False)])
 def test_g1_joint_layouts(g1_bench, width, pivot):
     from rlinf.envs.real.unitree_g1 import G1JointEnv
@@ -8660,7 +9239,7 @@ def test_g1_joint_layouts(g1_bench, width, pivot):
         np.testing.assert_array_equal(targets["action.right_ee_rpy"], row[6:12])
         np.testing.assert_allclose(targets["action.left_gripper"], [4.2])
         if width == 21:
-            np.testing.assert_array_equal(targets["action.pivot"], row[14:])
+            np.testing.assert_array_equal(targets["action.pivot"], row[-7:])
         else:
             assert "action.pivot" not in targets
 
