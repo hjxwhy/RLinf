@@ -494,7 +494,9 @@ class G1Connection(Arm):
             poses.append(np.concatenate([ee[:3], rot6d_to_rpy(ee[3:])]))
         self._ik.reset(q)
         count = self._ik.fallback_count_waist
-        self._ik.solve_base_ik_adaptive_waist(*poses, lower, q)
+        self._ik.solve_base_ik_adaptive_waist(
+            *poses, lower, q, fixed_waist=FIXED_PIVOT[[3, 5, 4]]
+        )
         self._ik.reset(q)
         if self._ik.fallback_count_waist != count:
             raise RuntimeError("G1 IK returned a fallback during warmup.")

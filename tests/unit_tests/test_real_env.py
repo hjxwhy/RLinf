@@ -8887,7 +8887,7 @@ def test_g1_local_execution_requires_fresh_confirmation_and_prediction(
             assert len(g1_bench.sent) == 2
             for sent in g1_bench.sent:
                 np.testing.assert_allclose(
-                    sent["action.pivot"], [2, 2, 2, 0, 0.15, 0, 2]
+                    sent["action.pivot"], [0, 0, 0, 0, 0.15, 0, 0.74]
                 )
             np.testing.assert_array_equal(
                 g1_bench.inputs[0][0]["action.left_ee_rpy"], np.full(6, 2)
@@ -9269,7 +9269,7 @@ def test_g1_command_period_includes_ik_and_restarts_after_stalls(
         assert intervals[7] >= period - 0.001 - 1e-9
 
 
-def test_g1_ik_optimizes_waist_from_feedback_and_ignores_predicted_angles():
+def test_g1_ik_uses_fixed_pivot_for_initialization_and_policy_actions():
     """Use the installed Mink solver without opening DDS or cameras."""
     ik = pytest.importorskip("g1_deploy.joint.ik").WBC_IK
     from g1_deploy.joint.kinematics import FIXED_PIVOT
@@ -9291,31 +9291,31 @@ def test_g1_ik_optimizes_waist_from_feedback_and_ignores_predicted_angles():
         "action.right_ee_rpy": right,
         "action.left_gripper": np.array([1.5]),
         "action.right_gripper": np.array([2.5]),
-        "action.pivot": np.array([0.1, 0, 0, 1.2, -0.4, 0.3, 0.74]),
+        "action.pivot": np.array([0.1, -0.2, 0.3, 1.2, -0.4, 0.3, 0.82]),
     }
     try:
         ik.reset(arms)
         initial = solve_g1_action(action, state, fixed_waist=True)
         q = np.r_[initial["action.left_arm"], initial["action.right_arm"]]
-        np.testing.assert_allclose(initial["action.pivot"][3:6], FIXED_PIVOT[3:6])
+        np.testing.assert_array_equal(initial["action.pivot"], FIXED_PIVOT)
         np.testing.assert_allclose(initial["action.tau"], ik.gravity(q, lower[12:]))
 
         left[0] += 0.23
         right[0] += 0.23
+        lower[12:] = [0.12, -0.05, 0.08]
         ik.reset(arms)
         first = solve_g1_action(action, state)
         np.testing.assert_array_equal(action["action.pivot"][3:6], [1.2, -0.4, 0.3])
-        action["action.pivot"][3:6] = [-1.5, 0.5, -0.4]
+        action["action.pivot"][:] = [-0.2, 0.1, -0.3, -1.5, 0.5, -0.4, 0.68]
         ik.reset(arms)
         second = solve_g1_action(action, state)
         for key in ("pivot", "left_arm", "right_arm", "tau"):
             np.testing.assert_allclose(first[f"action.{key}"], second[f"action.{key}"])
         pivot = second["action.pivot"]
-        np.testing.assert_allclose(pivot[[0, 1, 2, 6]], [0.1, 0, 0, 0.74])
+        np.testing.assert_array_equal(pivot, FIXED_PIVOT)
         q = np.r_[second["action.left_arm"], second["action.right_arm"]]
-        waist = pivot[[3, 5, 4]]
         np.testing.assert_allclose(
-            second["action.tau"], ik.gravity(q, waist), atol=1e-6
+            second["action.tau"], ik.gravity(q, lower[12:]), atol=1e-6
         )
 
         ik.reset(arms)
@@ -9324,12 +9324,7 @@ def test_g1_ik_optimizes_waist_from_feedback_and_ignores_predicted_angles():
         )
         fixed_q = np.r_[fixed["action.left_arm"], fixed["action.right_arm"]]
         np.testing.assert_array_equal(fixed["action.pivot"], FIXED_PIVOT)
-        target_xyz = np.array([left[:3], right[:3]])
-        assisted = np.array(ik.solve_fk_base(q, np.r_[lower[:12], waist]))
-        arms_only = np.array(ik.solve_fk_base(fixed_q, lower))
-        assert np.linalg.norm(assisted[:, :3] - target_xyz) < np.linalg.norm(
-            arms_only[:, :3] - target_xyz
-        )
+        np.testing.assert_allclose(q, fixed_q)
     finally:
         ik.reset()
 

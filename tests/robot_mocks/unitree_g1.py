@@ -163,14 +163,12 @@ class G1Bench:
     def reset(self, q):
         self.stopped.clear()
 
-    def solve_base_ik_adaptive_waist(self, left, right, lower, q):
+    def solve_base_ik_adaptive_waist(self, left, right, lower, q, *, fixed_waist):
+        np.testing.assert_allclose(fixed_waist, [0, 0, 0.15])
         self.warmup_q = q
 
     def solve(self, targets, **measurements):
-        pivot = np.array(
-            targets.get("action.pivot", [0, 0, 0, 0, 0.15, 0, 0.74]), dtype=float
-        )
-        pivot[3:6] = [0, 0.15, 0]
+        pivot = np.array([0, 0, 0, 0, 0.15, 0, 0.74])
         if measurements["fixed_waist"]:
             self.pose_inputs.append(
                 (targets["action.left_ee_rpy"], targets["action.right_ee_rpy"])
