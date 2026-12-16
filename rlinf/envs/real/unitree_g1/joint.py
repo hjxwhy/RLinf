@@ -40,7 +40,7 @@ from rlinf.robotics.parts.arms.unitree_g1 import (
 from rlinf.scheduler import WorkerInfo
 from rlinf.utils.logging import get_logger
 
-from .action_codec import decode_action, hold_action
+from .action_codec import WristTransition, decode_action, hold_action
 
 Observation = dict[str, dict[str, np.ndarray]]
 CONTROL_HZ = 30
@@ -150,6 +150,8 @@ class G1JointEnv(G1PolicyEnv):
         self._interactive = cfg.observe_only or local
         self.policy_enabled = not self._interactive
         self.last_command: tuple[dict[str, np.ndarray], bool] | None = None
+        self.sync_chunk = False
+        self._transition: WristTransition | None = None
         if not cfg.is_dummy:
             self._hardware = get_hardware_config(
                 G1RobotConfig, robot_info, is_dummy=False
@@ -203,8 +205,20 @@ class G1JointEnv(G1PolicyEnv):
                 frames = {key: state[key]["frame"] for key in CAMERAS}
             self._last_obs = {"state": {"proprio": state["proprio"]}, "frames": frames}
         if restart_clock:
+            # A new episode or permission handoff starts from fresh feedback.
+            self.last_command = None
+            self._transition = None
+            self.sync_chunk = False
             self._next_tick = time.monotonic()
         return self._last_obs
+
+    def begin_sync_chunk(self, size: int) -> None:
+        """Join wrist targets over 200 ms, leaving the final frame untouched."""
+        self.sync_chunk = True
+        self._transition = None
+        intervals = min(size - 1, round(0.2 * self.config.control_hz))
+        if self.last_command is not None and intervals > 0:
+            self._transition = WristTransition(self.last_command[0], intervals)
 
     def _confirm(self) -> None:
         path = Path(self.config.operator_confirm_file)
@@ -275,7 +289,7 @@ class G1JointEnv(G1PolicyEnv):
         if self._stopped.is_set():
             return None
         self._finish_tick()
-        if self._interactive:
+        if self._interactive or self.sync_chunk:
             self.last_command = (solved or targets, bool(solved))
         return self.refresh(restart_clock=False)
 
@@ -294,6 +308,8 @@ class G1JointEnv(G1PolicyEnv):
                 targets = decode_action(
                     action, self.config.action_dim, self.config.enable_pivot
                 )
+                if self._transition is not None:
+                    self._transition.apply(targets)
                 self.apply_target(targets)
             except Exception as exc:
                 return self.step_result(fault=exc)

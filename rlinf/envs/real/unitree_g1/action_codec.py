@@ -19,7 +19,44 @@ import numpy as np
 from rlinf.robotics.parts.base import Action
 
 
-def decode_action(action: np.ndarray, width: int, enable_pivot: bool) -> Action:
+class WristTransition:
+    """Fade the initial pose offset while preserving motion within a G1 chunk."""
+
+    def __init__(self, previous: Action, intervals: int) -> None:
+        self.previous = previous
+        self.intervals = intervals
+        self.index = 0
+        self.offsets: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+
+    def apply(self, targets: dict[str, np.ndarray]) -> None:
+        """Replace only the decoded wrist poses, leaving the model array intact."""
+        if self.index >= self.intervals:
+            return
+        from scipy.spatial.transform import Rotation
+
+        t = self.index / self.intervals
+        weight = 1 - t * t * (3 - 2 * t)
+        for key in ("action.left_ee_rpy", "action.right_ee_rpy"):
+            pose = targets[key]
+            rotation = Rotation.from_euler("xyz", pose[3:])
+            if self.index == 0:
+                last = self.previous[key]
+                delta = Rotation.from_euler("xyz", last[3:]) * rotation.inv()
+                self.offsets[key] = last[:3] - pose[:3], delta.as_rotvec()
+                targets[key] = last.copy()
+            else:
+                translation, rotvec = self.offsets[key]
+                corrected = pose.copy()
+                corrected[:3] += weight * translation
+                correction = Rotation.from_rotvec(weight * rotvec)
+                corrected[3:] = (correction * rotation).as_euler("xyz")
+                targets[key] = corrected
+        self.index += 1
+
+
+def decode_action(
+    action: np.ndarray, width: int, enable_pivot: bool
+) -> dict[str, np.ndarray]:
     """Select the command fields, skipping predicted leg joints and base in WBC."""
     action = np.asarray(action, dtype=np.float32)
     if action.shape != (width,) or not np.isfinite(action).all():

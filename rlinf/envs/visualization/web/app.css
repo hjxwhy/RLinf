@@ -81,8 +81,10 @@ figcaption { font-size:12px; color:var(--muted); padding-top:8px }
 .chart-toolbar select { padding:7px 10px; min-width:150px; font-size:12px }
 .legend { display:flex; gap:18px; align-items:center; flex-wrap:wrap; margin:18px 0 8px }
 .legend label { display:flex; align-items:center; gap:4px; cursor:pointer; font-size:11px }
+.legend label[hidden] { display:none }
 .legend input { margin:0; accent-color:currentColor }
 .command { color:var(--blue) }
+.raw { color:#9333ea }
 .live { color:var(--green) }
 .input { color:var(--orange) }
 .freeze { margin-left:auto }

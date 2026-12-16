@@ -8184,6 +8184,12 @@ def test_g1_observe_only_dashboard(g1_bench, monkeypatch, end):
             assert not frame["executed"]
             assert frame["values"]["command.ee.left.x"] == 2
             assert ui.status()["inferences"] == 2
+            env.chunk_step(actions * 3)
+            first, last = ui.telemetry.since()["frames"][-2:]
+            assert first["values"]["raw.ee.left.x"] == 3
+            assert first["values"]["command.ee.left.x"] == 2
+            assert first["values"]["input.ee.left.x"] == 17
+            assert last["values"]["command.ee.left.x"] == 3
             if end == "exit":
                 command("pause")
                 final = pool.submit(env.chunk_step, actions)
@@ -9075,6 +9081,55 @@ def test_g1_observe_only_rejects_writable_config():
 
     with pytest.raises(ValueError, match="observe_only requires dry_run"):
         G1JointEnv({"observe_only": True, "dry_run": False}, None, None, 0)
+
+
+def test_g1_sync_wrist_transition_preserves_policy_and_other_actions(
+    g1_bench, monkeypatch
+):
+    from rlinf.envs.real import RealWorldEnv
+    from rlinf.robotics import G1RobotConfig
+
+    cfg = _g1_eval_cfg(monkeypatch).env.eval
+    worker = SimpleNamespace(hardware_infos=[_robot_info(G1RobotConfig(0))])
+    with closing(RealWorldEnv(cfg, 1, 0, 1, worker)) as env:
+        env.reset()
+        previous = np.zeros((1, 1, 40), np.float32)
+        previous[0, 0, 5] = np.deg2rad(179)
+        env.chunk_step(previous)
+        chunk = np.zeros((1, 8, 40), np.float32)
+        chunk[0, :, 0] = np.arange(8) * 0.001
+        chunk[0, :, 1] = 0.03
+        chunk[0, :, 5] = np.deg2rad(-179)
+        chunk[0, :, 8] = -0.02
+        chunk[0, :, 12:14] = [1.0, 2.5]
+        chunk[0, :, -7:] = [0.1, 0, 0.2, 0, 0.15, 0, 0.74]
+        original = chunk.copy()
+        env.chunk_step(chunk)
+        np.testing.assert_array_equal(chunk, original)
+        commands = [t for t, _ in g1_bench.inputs[1:]]
+        left = np.stack([t["action.left_ee_rpy"] for t in commands])
+        right = np.stack([t["action.right_ee_rpy"] for t in commands])
+        np.testing.assert_array_equal(left[0], previous[0, 0, :6])
+        np.testing.assert_array_equal(left[6:], chunk[0, 6:, :6])
+        np.testing.assert_allclose(left[:, 0], chunk[0, :, 0])
+        assert np.max(np.abs(np.diff(left[:, 1]))) < 0.008
+        assert np.max(np.abs(np.diff(np.unwrap(left[:, 5])))) < np.deg2rad(0.6)
+        np.testing.assert_allclose(right[[0, 3, 6], 2], [0, -0.01, -0.02])
+        for cmd in commands:
+            np.testing.assert_array_equal(cmd["action.pivot"], chunk[0, 0, -7:])
+            np.testing.assert_array_equal(cmd["action.left_gripper"], [1.0])
+            np.testing.assert_array_equal(cmd["action.right_gripper"], [2.5])
+
+        env.reset()
+        env.chunk_step(np.zeros_like(chunk[:, :2]))
+        np.testing.assert_array_equal(g1_bench.inputs[-2][0]["action.left_ee_rpy"], 0)
+        # RTC calls the notification hook and step directly, without chunk_step.
+        env.on_action_chunk_begin()
+        env.step(chunk[:, 0])
+        np.testing.assert_array_equal(
+            g1_bench.inputs[-1][0]["action.left_ee_rpy"], chunk[0, 0, :6]
+        )
+        assert not g1_bench.sent
 
 
 def test_g1_realworld_eval_records_wbc_chunk_and_ordered_views(

@@ -1,7 +1,7 @@
 'use strict';
 
 const $ = id => document.getElementById(id);
-const colors = {command: '#2563eb', live: '#0c8a73', input: '#c37b16'};
+const colors = {command: '#2563eb', live: '#0c8a73', input: '#c37b16', raw: '#9333ea'};
 const buttons = document.querySelectorAll('[data-command]');
 const groups = new Map();
 const cameras = new Map();
@@ -222,7 +222,7 @@ function showStatus(s) {
   const preview = Boolean(s.prediction_only || s.execution);
   const verb = preview ? '推理' : '执行';
   $('stepLabel').textContent = preview ? '预测帧数' : '执行帧数';
-  $('commandLabel').textContent = preview ? '预测动作' : '下发动作';
+  showSignalLabels(preview);
   document.querySelector('label.live').hidden = preview;
   for (const button of buttons) {
     button.disabled = busy || !s.commands.includes(button.dataset.command);
@@ -292,9 +292,18 @@ function addSignals(values, labels = {}) {
   }
 }
 
+function showSignalLabels(preview) {
+  const axes = groups.get($('group').value);
+  const hasRaw = axes && Array.from(axes.values()).some(signals => signals.has('raw'));
+  $('rawLegend').hidden = !hasRaw;
+  $('commandLabel').textContent = hasRaw ? '衔接后目标' : preview ? '预测动作' : '下发动作';
+  $('inputLabel').textContent = hasRaw ? '机器人反馈' : '模型输入状态';
+}
+
 function draw() {
   const canvas = $('chart'), axes = groups.get($('group').value);
   if (!axes || !canvas.clientWidth) return;
+  showSignalLabels(lastStatus.prediction_only || lastStatus.execution);
   const width = canvas.clientWidth, height = Math.max(310, axes.size * 70 + 24);
   const scale = window.devicePixelRatio || 1;
   canvas.style.height = height + 'px';
@@ -333,7 +342,8 @@ function draw() {
     }
     for (const source of series) {
       ctx.strokeStyle = colors[source];
-      ctx.setLineDash(source === 'live' ? [6, 3] : source === 'input' ? [2, 3] : []);
+      ctx.setLineDash(source === 'raw' ? [4, 4] :
+        source === 'live' ? [6, 3] : source === 'input' ? [2, 3] : []);
       ctx.lineWidth = 1.7;
       ctx.beginPath();
       let connected = false;

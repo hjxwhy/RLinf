@@ -482,6 +482,11 @@ class RealWorldEnv(gym.Env):
         raw_chunk_intervene_flag = []
         raw_chunk_rlt_switch_flags = []
         self.on_action_chunk_begin()
+        # RTC submits individual steps and owns its own trajectory overlap.
+        for env in self.env.envs:
+            begin = get_env_attr(env, "begin_sync_chunk")
+            if begin is not None:
+                begin(chunk_size)
         for i in range(chunk_size):
             actions = chunk_actions[:, i]
             extracted_obs, step_reward, terminations, truncations, infos = self.step(

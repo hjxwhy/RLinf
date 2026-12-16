@@ -39,7 +39,9 @@ def signals(source: str, fields: Mapping[str, np.ndarray]) -> dict[str, float]:
 
     values = {}
     for key, raw in fields.items():
-        if source != "command" and not key.startswith("observation.state."):
+        if source not in ("command", "raw") and not key.startswith(
+            "observation.state."
+        ):
             continue
         name = key.removeprefix("observation.state.").removeprefix("action.")
         data = np.asarray(raw).reshape(-1)
@@ -163,7 +165,11 @@ class G1DashboardWrapper(DashboardWrapper):
         self._publish({})
 
     def _publish(
-        self, targets: dict[str, np.ndarray], *, executed: bool = False
+        self,
+        targets: dict[str, np.ndarray],
+        *,
+        executed: bool = False,
+        raw: np.ndarray | None = None,
     ) -> None:
         state = self._last_obs["state"]["proprio"]
         fields = {}
@@ -177,8 +183,19 @@ class G1DashboardWrapper(DashboardWrapper):
             ]
             for key, src in CAMERAS.items()
         }
+        values = signals("input", fields) | signals("command", targets)
+        if raw is not None:
+            values.update(
+                signals(
+                    "raw",
+                    {
+                        "action.left_ee_rpy": raw[:6],
+                        "action.right_ee_rpy": raw[6:12],
+                    },
+                )
+            )
         self.dashboard.telemetry.publish(
-            signals("input", fields) | signals("command", targets),
+            values,
             images,
             elapsed=self._steps / self._joint.config.control_hz,
             executed=executed,
@@ -337,7 +354,11 @@ class G1DashboardWrapper(DashboardWrapper):
             if not self._stopped.is_set():
                 self._steps += 1
                 targets, executed = self._joint.last_command
-                self._publish(targets, executed=executed)
+                self._publish(
+                    targets,
+                    executed=executed,
+                    raw=action if self._joint.sync_chunk else None,
+                )
         except Exception as exc:
             return self._joint.step_result(fault=exc)
         finally:

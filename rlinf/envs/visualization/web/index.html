@@ -97,8 +97,9 @@
       </div>
       <div class="legend">
         <label class="command"><input type="checkbox" value="command" checked><span id="commandLabel">下发动作</span></label>
+        <label class="raw" id="rawLegend" hidden><input type="checkbox" value="raw" checked>模型原始目标</label>
         <label class="live"><input type="checkbox" value="live" checked>机器人实测</label>
-        <label class="input"><input type="checkbox" value="input" checked>模型输入状态</label>
+        <label class="input"><input type="checkbox" value="input" checked><span id="inputLabel">模型输入状态</span></label>
         <label class="freeze"><input id="freeze" type="checkbox">冻结图表</label>
       </div>
       <canvas id="chart" aria-label="状态和动作曲线"></canvas>
