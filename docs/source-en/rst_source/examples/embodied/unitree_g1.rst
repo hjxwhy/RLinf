@@ -36,7 +36,7 @@ Before each action, the worker reads the latest joint feedback and solves IK loc
 Setup and Run
 ----------------------------
 
-Use the same RLinf revision, Python minor version and Ray version on both nodes. Run commands from the RLinf root. This example uses Linux x86-64 and Python 3.12. Follow :doc:`the installation guide <../../start/installation>` for the base tools.
+Use the same RLinf revision, Python minor version and Ray version on both nodes. Run commands from the RLinf root. This example uses Linux x86-64 and Python 3.12. Follow :doc:`the installation guide <../../start/installation>` to install ``rlinf-cli`` on both nodes.
 
 .. tab-set::
 
@@ -48,7 +48,7 @@ Use the same RLinf revision, Python minor version and Ray version on both nodes.
 
       .. code-block:: bash
 
-         bash requirements/install.sh --python 3.12 --no-flash-attn embodied --env dummy
+         rlinf install --python 3.12 --no-flash-attn embodied --env dummy
          source .venv/bin/activate
          export G1_DEPLOY="$PWD/g1_deploy"
 
@@ -145,7 +145,7 @@ Use the same RLinf revision, Python minor version and Ray version on both nodes.
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh realworld_g1_joint_eval \
+         rlinf eval realworld_g1_joint_eval \
            rollout.model.model_path="${CKPT:?}" \
            env.eval.override_cfg.is_dummy=false env.eval.override_cfg.dry_run=true
 

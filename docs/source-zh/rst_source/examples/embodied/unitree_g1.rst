@@ -36,7 +36,7 @@ GPU 节点（rank 0）负责预测动作块。机器人节点（rank 1）上的 
 安装与运行
 ----------------------------
 
-两台机器使用同一版 RLinf，Python 主次版本和 Ray 版本也要一致。以下命令都在 RLinf 根目录执行，示例采用 Linux x86-64 和 Python 3.12。基础工具见 :doc:`安装指南 <../../start/installation>`。
+两台机器使用同一版 RLinf，Python 主次版本和 Ray 版本也要一致。以下命令都在 RLinf 根目录执行，示例采用 Linux x86-64 和 Python 3.12。按 :doc:`安装指南 <../../start/installation>` 在两台机器上安装 ``rlinf-cli``。
 
 .. tab-set::
 
@@ -48,7 +48,7 @@ GPU 节点（rank 0）负责预测动作块。机器人节点（rank 1）上的 
 
       .. code-block:: bash
 
-         bash requirements/install.sh --python 3.12 --no-flash-attn embodied --env dummy
+         rlinf install --python 3.12 --no-flash-attn embodied --env dummy
          source .venv/bin/activate
          export G1_DEPLOY="$PWD/g1_deploy"
 
@@ -145,7 +145,7 @@ GPU 节点（rank 0）负责预测动作块。机器人节点（rank 1）上的 
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh realworld_g1_joint_eval \
+         rlinf eval realworld_g1_joint_eval \
            rollout.model.model_path="${CKPT:?}" \
            env.eval.override_cfg.is_dummy=false env.eval.override_cfg.dry_run=true
 

@@ -29,7 +29,7 @@ from omegaconf import DictConfig, OmegaConf
 from torch import Tensor
 
 from rlinf.envs.real.venv import NoAutoResetSyncVectorEnv
-from rlinf.envs.utils import get_env_attr, to_tensor
+from rlinf.envs.utils import get_env_attr, to_tensor, valid_action_mask_from_counts
 from rlinf.robotics.discovery import RobotInfo
 from rlinf.scheduler import WorkerInfo
 
@@ -46,9 +46,7 @@ EnvInfos = dict[str, Any]
 StepResult = tuple[Observation, Tensor, Tensor, Tensor, EnvInfos]
 
 #: The same, one entry per step of an action chunk.
-ChunkStepResult = tuple[
-    list[Observation], list[Tensor], list[Tensor], list[Tensor], list[EnvInfos]
-]
+ChunkStepResult = tuple[list[Observation], Tensor, Tensor, Tensor, list[EnvInfos]]
 
 
 class RealWorldEnv(gym.Env):
@@ -233,6 +231,11 @@ class RealWorldEnv(gym.Env):
                 )
             holds.append(hold)
         return np.stack(holds, axis=0)
+
+    def smooth_intervention_active(self) -> bool | None:
+        """Return the robot's next-chunk decision, or None for flag-based control."""
+        get_state = get_env_attr(self.env.envs[0], "smooth_intervention_active")
+        return get_state() if get_state is not None else None
 
     @property
     def action_space(self) -> gym.Space:
@@ -468,6 +471,7 @@ class RealWorldEnv(gym.Env):
                 on_begin()
 
     def chunk_step(self, chunk_actions: np.ndarray) -> ChunkStepResult:
+        """Execute a chunk and mask unused slots after an explicit episode stop."""
         # Shape: [num_envs, chunk_steps, action_dim].
         chunk_size = chunk_actions.shape[1]
         obs_list = []
@@ -481,6 +485,7 @@ class RealWorldEnv(gym.Env):
         raw_chunk_intervene_actions = []
         raw_chunk_intervene_flag = []
         raw_chunk_rlt_switch_flags = []
+        executed_steps = None
         self.on_action_chunk_begin()
         # RTC submits individual steps and owns its own trajectory overlap.
         for env in self.env.envs:
@@ -513,6 +518,33 @@ class RealWorldEnv(gym.Env):
             ):
                 break
 
+            if (
+                self.auto_reset
+                and infos.get("end_action_chunk", False)
+                and (terminations | truncations).any()
+            ):
+                # Only explicit stop requests cut a chunk short. Other policies
+                # score the full chunk and expect every action to run.
+                executed_steps = i + 1
+                remaining = chunk_size - i - 1
+                obs_list.extend(copy.deepcopy(extracted_obs) for _ in range(remaining))
+                infos_list.extend({} for _ in range(remaining))
+                if remaining:
+                    infos_list[-1] = copy.deepcopy(infos)
+                for slots in (
+                    chunk_rewards,
+                    raw_chunk_terminations,
+                    raw_chunk_truncations,
+                    raw_chunk_intervene_actions,
+                    raw_chunk_intervene_flag,
+                    raw_chunk_rlt_switch_flags,
+                ):
+                    if slots:
+                        slots.extend(
+                            torch.zeros_like(slots[-1]) for _ in range(remaining)
+                        )
+                break
+
         chunk_rewards = torch.stack(chunk_rewards, dim=1)  # [num_envs, chunk_steps]
         raw_chunk_terminations = torch.stack(
             raw_chunk_terminations, dim=1
@@ -542,6 +574,10 @@ class RealWorldEnv(gym.Env):
             obs_list[-1], infos_list[-1] = self._handle_auto_reset(
                 past_dones.cpu().numpy(), obs_list[-1], infos_list[-1]
             )
+            if executed_steps is not None:
+                infos_list[-1]["valid_action_mask"] = valid_action_mask_from_counts(
+                    executed_steps, chunk_size
+                )
         elif not past_dones.any():
             obs_list[-1] = self.policy_observation(obs_list[-1])
 
