@@ -10,10 +10,11 @@ num_action_chunks: 30
 unnorm_key: unitree_g1_jidi_fullbody_v1
 image_size: [320, 448]
 backbone_backend: eager
-# Single-observation CUDA graphs support fp32 and tf32. Null keeps the
+# Batched CUDA graphs support fp32 and tf32. Null keeps the
 # backend default (eager sampling for eager, graph replay for vLLM).
 action_head_graph: null
-# Python interpreter with vLLM 0.23. Defaults to the policy interpreter.
+# Defaults to the policy interpreter. The G1 launcher uses G1_GPU_VENV.
 vllm_python: null
-vllm_gpu_memory_utilization: 0.28
+# Allow room for the BF16 backbone and its KV cache on a 24 GiB GPU.
+vllm_gpu_memory_utilization: 0.52
 vllm_max_model_len: 2048

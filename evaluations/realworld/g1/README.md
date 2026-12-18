@@ -1,17 +1,15 @@
-# Run a G1 evaluation on two machines
+# Run inference for one or two G1 robots on one GPU server
 
 Run Ray and StarVLA on the GPU server. Use the local dashboard on robot-1 to preview predictions and control execution. [中文](README.zh-CN.md)
 
-## Start the evaluation
+## Start with one robot
 
 Use the same RLinf checkout on both machines. Keep the first two terminals open. Skip either Ray startup step if that node is already running.
 
-**1. GPU server, terminal A.** Start the Ray head with the dependencies and token from the current setup.
+**1. GPU server, terminal A.** Start the Ray head. Use the same Ray version and private token on all machines. See [environment settings](#use-another-machine-or-environment).
 
 ```bash
 cd /home/jensen/codes/RLinf
-export G1_RUNTIME_DIR=/tmp/g1live.8H2e0m3V
-export G1_GPU_PYTHONPATH="$G1_RUNTIME_DIR/pkg:/tmp/g1-eval-deps:/tmp/g1-eval-sim"
 bash evaluations/realworld/g1/gpu.sh --head-only
 ```
 
@@ -19,29 +17,60 @@ bash evaluations/realworld/g1/gpu.sh --head-only
 
 ```bash
 cd /home/unitree/jensen/RLinf
-export G1_RUNTIME_DIR=/tmp/g1live.8H2e0m3V
 bash evaluations/realworld/g1/join.sh
 ```
 
-**3. GPU server, terminal B.** Once robot-1 joins, start the 100k checkpoint with RTC. Check that the startup log shows `runner.rtc.enabled` set to `true` and `rollout.model.action_head_graph` set to `fp32`. The launcher uses FP32 CUDA graphs for the action head with or without RTC.
+**3. GPU server, terminal B.** Once robot-1 joins, start the 100k checkpoint with RTC.
 
 ```bash
 cd /home/jensen/codes/RLinf
-export G1_RUNTIME_DIR=/tmp/g1live.8H2e0m3V
-export G1_GPU_PYTHONPATH="$G1_RUNTIME_DIR/pkg:/tmp/g1-eval-deps:/tmp/g1-eval-sim"
 bash evaluations/realworld/g1/gpu.sh --rtc
 ```
 
 Omit `--rtc` to execute full action chunks. Add `--observe-only` to disable robot commands for the entire run. Exit the current evaluation before switching modes.
 
-## Use the dashboard on robot-1
+By default, the Qwen backbone runs with vLLM from the virtual environment specified by `G1_GPU_VENV`. To compare with eager inference, run `export G1_BACKBONE_BACKEND=eager` before launch. Both backends default to FP32 CUDA graphs for the action head with or without RTC.
 
-Open the [dashboard](http://127.0.0.1:8765) on robot-1 once the evaluation creates the environment. Running `join.sh` alone only joins Ray. Check the session with `bash evaluations/realworld/robot_dashboard.sh status`.
+To compare FP32 and TF32 predictions, run `bash evaluations/realworld/g1/gpu.sh --observe-only` in terminal B. Exit the evaluation, then repeat with `G1_ACTION_HEAD_GRAPH=tf32` before `bash`. TF32 can change the predicted commands. Compare both previews on the dashboard before enabling execution.
+
+## Run robot-1 and robot-2 together
+
+Keep the Ray head from step 1. For step 2, run `cd /home/unitree/jensen/RLinf && bash joint.sh` on each preconfigured robot PC. These machine-local scripts assign ranks 1 and 2 respectively. The repository's `g1/join.sh` always uses rank 1. If the local scripts are unavailable, use [join_robot.sh](../join_robot.sh) with `--node-rank 1` and `--node-rank 2` respectively.
+
+Once both robots join, run the following command in terminal B. Both robots share one inference service. Each dashboard can start and pause inference independently. This command disables robot commands.
+
+```bash
+bash evaluations/realworld/g1/gpu.sh --robots 2 --rtc --observe-only
+```
+
+Without `--rtc`, rollout uses a 3 ms batching window when both sessions are open. This also applies to collection. RTC processes requests individually. All modes use lossless compression for camera images. Each robot logs round-trip, queue and inference times. Synchronous runs also report backbone and action head times. The transport estimate includes serialization and reply handling.
+
+The GPU launcher assigns DDS interfaces by rank. It uses `G1_DDS_INTERFACE` for robot-1 and `G1_ROBOT_2_DDS_INTERFACE` (default `enx9c69d38a75a7`) for robot-2. Each PC reaches its own camera at `192.168.123.164:5555` over a separate wired network. Omitting `--robots` selects robot-1 alone.
+
+## Collect and label real episodes
+
+After both robots join Ray, run this command in terminal B. For robot-1 alone, omit `--robots 2`.
+
+```bash
+bash evaluations/realworld/g1/gpu.sh --robots 2 --collect
+```
+
+Collection uses synchronous chunks. Leave out `--rtc`. Add `--observe-only` to check connectivity without sending commands or recording actions.
+
+Use the dashboard controls below to authorize execution. Release control or pause, then choose **成功** or **失败** before starting another execution or closing the dashboard. Label each episode once. Success gives a final reward of 1 and failure gives 0. Unlabeled episodes end as truncated. Collection keeps the policy fixed.
+
+The server writes to `logs/<run>/episodes/<session>/<episode>/`. Each NPZ file contains the prediction, published command fields, feedback before and after each step, execution timing and camera views at both ends of the chunk. A feedback read confirms that the controller returned data after publication. It cannot establish that the robot reached the target. The server skips previews, initialization and return motions. If a worker disappears, only chunks received by the head survive.
+
+Read a finalized episode with `RobotReplay.read(path)` from `rlinf.data.storage.replay.robot`. Pass the directory containing `outcome.json`. The iterator returns variable-length chunks with per-step rewards and termination and truncation flags. The parent directory's `session.json` records the robot node rank and checkpoint path.
+
+## Use the dashboard on each robot
+
+Open the [dashboard](http://127.0.0.1:8765) on each robot PC once the evaluation creates the environment. Running `join.sh` alone only joins Ray. Check the session with `bash evaluations/realworld/robot_dashboard.sh status`.
 
 - Enter the task, click **应用指令**, then **开始推理**. Predictions start in preview mode. You can pause and resume.
 - **初始化姿态** moves both arms and opens the grippers. Model control requires confirmation through **开启真机下发** or **允许模型接管**.
-- **停止下发并回位** returns the arms to the initial pose, holds them there and opens both grippers while predictions continue. **停止推理并回位** also stops predictions. Both actions move the robot.
-- **退出客户端** ends the evaluation. Repeat step 3 while both Ray nodes stay online.
+- **停止下发并回位** returns the arms to the initial pose, holds them there and opens both grippers while predictions continue. **停止推理并回位** also stops predictions. Both actions move the robot. Even when both robots stop inference, the workers stay ready and the model stays loaded.
+- **退出客户端** ends the current robot's session. The last exit ends the run, including collection. If all Ray nodes are still online, repeat step 3 to start another run.
 
 ## Use another machine or environment
 
@@ -49,4 +78,4 @@ Override the [cluster settings](cluster.env) in your shell before launch. Ray us
 
 The GPU server uses `$HOME/codes/starVLA/.venv` and the checkpoint paths in [gpu.sh](gpu.sh). Override them with `G1_GPU_VENV`, `G1_CHECKPOINT` and `G1_BASE_VLM`. The default `G1_UNNORM_KEY` is `410_g1_without_ir_rec`. Install a compatible `g1_deploy` package in the robot PC's RLinf `.venv`.
 
-The example paths under `/tmp` belong to the current setup and may disappear after a reboot. Omit `G1_GPU_PYTHONPATH` when the GPU environment includes all dependencies. Use the same Ray version and private token on both machines. Put the token in `$G1_RUNTIME_DIR/token` or set `G1_TOKEN_FILE` on each host. The default runtime directory is `$HOME/.local/share/rlinf/g1`. Keep the token outside the repository.
+Set `G1_GPU_PYTHONPATH` in both GPU terminals if you need extra Python packages outside the virtual environment. Put the same private Ray token in `$HOME/.local/share/rlinf/g1/token` on each host. To change the runtime directory, set `G1_RUNTIME_DIR`. The launcher reads `$G1_RUNTIME_DIR/token` unless you set `G1_TOKEN_FILE`. Keep the token outside the repository.

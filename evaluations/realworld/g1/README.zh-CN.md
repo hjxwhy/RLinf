@@ -1,17 +1,15 @@
-# G1 双机启动
+# 在一台 GPU 服务器上为一台或两台 G1 运行推理
 
-GPU 服务器运行 Ray Head 和 StarVLA 推理，robot-1 读取相机与关节状态，在本机网页控制推理和下发。[English](README.md)
+GPU 服务器运行 Ray Head 和 StarVLA 推理，robot-1 读取相机与关节状态，在本机控制台控制推理和下发。[English](README.md)
 
-## 启动顺序
+## 启动单台机器人
 
-两台机器都需要这份 RLinf 代码。保留前两个终端，评测退出后可以只重跑第 3 步。已启动的 Ray 节点可以跳过相应步骤。
+两台机器都需要这份 RLinf 代码。保留前两个终端。已启动的 Ray 节点可以跳过相应步骤。
 
-**1. GPU 服务器，终端 A**。启动 Ray Head，使用当前联调环境的依赖和令牌。
+**1. GPU 服务器，终端 A**。启动 Ray 头节点。所有机器需使用相同版本的 Ray 和同一份私有令牌，详见[环境配置](#更换机器或运行环境)。
 
 ```bash
 cd /home/jensen/codes/RLinf
-export G1_RUNTIME_DIR=/tmp/g1live.8H2e0m3V
-export G1_GPU_PYTHONPATH="$G1_RUNTIME_DIR/pkg:/tmp/g1-eval-deps:/tmp/g1-eval-sim"
 bash evaluations/realworld/g1/gpu.sh --head-only
 ```
 
@@ -19,29 +17,60 @@ bash evaluations/realworld/g1/gpu.sh --head-only
 
 ```bash
 cd /home/unitree/jensen/RLinf
-export G1_RUNTIME_DIR=/tmp/g1live.8H2e0m3V
 bash evaluations/realworld/g1/join.sh
 ```
 
-**3. GPU 服务器，终端 B**。等 robot-1 加入后，加载 100k 权重并启用 RTC。检查启动日志，确认 `runner.rtc.enabled` 为 `true`，`rollout.model.action_head_graph` 为 `fp32`。无论是否启用 RTC，脚本都会为动作头开启 FP32 CUDA Graph。
+**3. GPU 服务器，终端 B**。等 robot-1 加入后，加载 100k 权重并启用 RTC。
 
 ```bash
 cd /home/jensen/codes/RLinf
-export G1_RUNTIME_DIR=/tmp/g1live.8H2e0m3V
-export G1_GPU_PYTHONPATH="$G1_RUNTIME_DIR/pkg:/tmp/g1-eval-deps:/tmp/g1-eval-sim"
 bash evaluations/realworld/g1/gpu.sh --rtc
 ```
 
 省略 `--rtc` 会按完整动作块推理。只看预测时，加上 `--observe-only` 禁用真机下发。切换模式前先退出当前评测。
 
-## 在 robot-1 上操作
+Qwen 主干网络默认使用 `G1_GPU_VENV` 指定的虚拟环境中的 vLLM。如需对比 eager 推理，启动前先执行 `export G1_BACKBONE_BACKEND=eager`。无论选择哪种后端、是否启用 RTC，动作头都默认使用 FP32 CUDA Graph。
 
-评测创建环境后，在 robot-1 打开 [控制台](http://127.0.0.1:8765)。单独运行 `join.sh` 只会加入 Ray。可以用 `bash evaluations/realworld/robot_dashboard.sh status` 查看会话状态。
+在终端 B 运行 `bash evaluations/realworld/g1/gpu.sh --observe-only`，用默认的 FP32 预览预测结果。退出评测后，在命令开头加上 `G1_ACTION_HEAD_GRAPH=tf32` 再跑一次。TF32 可能改变预测指令，开启真机下发前先在控制台对比两次的结果。
+
+## 同时为 robot-1 和 robot-2 推理
+
+沿用第 1 步的 Ray Head。第 2 步改为在两台已配置的机器人上分别执行 `cd /home/unitree/jensen/RLinf && bash joint.sh`。这两个本地脚本分别使用节点编号 1 和 2。仓库中的 `g1/join.sh` 固定使用编号 1。没有本地脚本时，使用 [join_robot.sh](../join_robot.sh) 并分别指定 `--node-rank 1` 和 `--node-rank 2`。
+
+两台机器人都加入后，在终端 B 启动双机推理预览。两台机器人共享同一个推理服务，各自在本机控制台开始和暂停推理。此命令禁用真机下发。
+
+```bash
+bash evaluations/realworld/g1/gpu.sh --robots 2 --rtc --observe-only
+```
+
+不启用 `--rtc` 时，如果两个会话都已建立，rollout 会等待 3 毫秒，将这段时间内收到的请求合成一批推理。采集时也采用这一方式。启用 RTC 后，两个请求分别推理。所有模式都对相机图像做无损压缩。每台机器人的日志都记录往返、排队和推理耗时。同步模式还会分别记录主干网络和动作头耗时。估算的传输耗时包含序列化和回包处理时间。
+
+GPU 端按节点编号分配 DDS 网卡。robot-1 使用 `G1_DDS_INTERFACE`，robot-2 使用 `G1_ROBOT_2_DDS_INTERFACE`（默认 `enx9c69d38a75a7`）。两台机器通过各自的有线网络访问同一地址 `192.168.123.164:5555` 的本地相机。省略 `--robots` 时仅使用 robot-1。
+
+## 采集真机数据并标注结果
+
+等两台机器人都加入 Ray 后，在终端 B 启动采集。只采集 robot-1 时，省略 `--robots 2`。
+
+```bash
+bash evaluations/realworld/g1/gpu.sh --robots 2 --collect
+```
+
+采集采用同步动作块。请勿同时使用 `--rtc`。只需检查连接时，加上 `--observe-only`，机器人不会下发或记录动作。
+
+按下文说明在控制台授权真机下发。关闭下发或暂停后，点击“成功”或“失败”，再开始下一次执行或退出客户端。每段执行只能标注一次。最后一步的奖励按标注结果计算，成功为 1，失败为 0。未标注的片段按截断处理。采集期间模型权重保持不变。
+
+服务器把数据写入 `logs/<run>/episodes/<session>/<episode>/`。每个 NPZ 文件保存模型预测、实际下发的指令、每步前后的状态反馈、执行耗时和动作块首尾的相机图像。下发后读到反馈只能说明控制器返回了数据，不能据此判断机器人是否到位。预览、初始化和回位动作都不计入。worker 突然离线时，服务器只能保留已收到的动作块。
+
+数据目录中出现 `outcome.json` 后，从 `rlinf.data.storage.replay.robot` 导入 `RobotReplay`，将该目录传给 `RobotReplay.read(path)`。迭代器按实际执行长度返回动作块，每步都带有奖励、终止和截断标记。上一级目录的 `session.json` 记录机器人节点编号和 checkpoint 路径。
+
+## 在机器人上操作
+
+评测创建环境后，在每台机器人上打开 [控制台](http://127.0.0.1:8765)。单独运行 `join.sh` 只会加入 Ray。可以用 `bash evaluations/realworld/robot_dashboard.sh status` 查看会话状态。
 
 - 填写任务指令，点击“应用指令”和“开始推理”。默认只预览预测，支持暂停和继续。
 - “初始化姿态”会移动双臂并张开夹爪。确认“开启真机下发”或“允许模型接管”后，模型才会控制机器人。
-- “停止下发并回位”会让双臂回位并保持，夹爪张开，预测继续。“停止推理并回位”还会停止预测。两个按钮都会触发运动。
-- “退出客户端”结束本次评测。只要两个 Ray 节点仍在线，下一次从第 3 步开始。
+- “停止下发并回位”会让双臂回位并保持，夹爪张开，预测继续。“停止推理并回位”还会停止预测。两个按钮都会触发运动。即使两台机器人都停止推理，worker 也会继续运行，模型仍在显存中。
+- “退出客户端”结束当前机器人的会话。最后一个会话退出后，本次评测或采集随之结束。只要 Ray 节点仍在线，下一次从第 3 步开始。
 
 ## 更换机器或运行环境
 
@@ -49,4 +78,4 @@ bash evaluations/realworld/g1/gpu.sh --rtc
 
 GPU 端默认使用 `$HOME/codes/starVLA/.venv`，权重路径见 [gpu.sh](gpu.sh)。可以设置 `G1_GPU_VENV`、`G1_CHECKPOINT`、`G1_BASE_VLM` 和 `G1_UNNORM_KEY`。当前归一化键为 `410_g1_without_ir_rec`。机器人端默认使用项目的 `.venv`，需要安装兼容的 `g1_deploy`。
 
-上述 `/tmp` 路径仅适用于本次联调环境，重启后可能被清理。使用已装齐依赖的虚拟环境时，省略 `G1_GPU_PYTHONPATH`。两端使用相同版本的 Ray，并将同一份私有令牌放在各自的 `$G1_RUNTIME_DIR/token`，或通过 `G1_TOKEN_FILE` 指定路径。运行目录默认为 `$HOME/.local/share/rlinf/g1`。令牌放在仓库外。
+如需加载虚拟环境以外的 Python 包，在 GPU 端的两个终端中设置 `G1_GPU_PYTHONPATH`。将同一份 Ray 私有令牌保存在各台机器的 `$HOME/.local/share/rlinf/g1/token`。如需更改运行目录，设置 `G1_RUNTIME_DIR`。启动脚本默认读取 `$G1_RUNTIME_DIR/token`，也可用 `G1_TOKEN_FILE` 指定令牌路径。令牌放在仓库外。

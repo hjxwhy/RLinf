@@ -85,6 +85,7 @@ class Dashboard:
         }
         self._export = export
         self.execution: ExecutionPermit | None = None
+        self.on_outcome: Callable[[str, bool], None] | None = None
         self._interrupt = False
         self.telemetry = Telemetry()
         self._server = ThreadingHTTPServer(("127.0.0.1", port), self._handler())
@@ -199,6 +200,18 @@ class Dashboard:
             )
 
         with self._lock:
+            if path == "/api/outcome":
+                episode = self._status.get("pending_episode")
+                if (
+                    not episode
+                    or data.get("episode") != episode
+                    or command not in ("success", "failure")
+                    or self.on_outcome is None
+                ):
+                    return None
+                self.on_outcome(episode, command == "success")
+                self._status["pending_episode"] = None
+                return {"message": "已提交任务结果"}
             controls = self._controls()
             if path == "/api/command":
                 if command not in controls["commands"]:
@@ -334,6 +347,7 @@ class Dashboard:
                     "/api/command",
                     "/api/execution",
                     "/api/instruction",
+                    "/api/outcome",
                 ):
                     self.send_error(404)
                     return

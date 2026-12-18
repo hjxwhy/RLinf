@@ -39,6 +39,13 @@
         <button type="button" id="disable" hidden>关闭下发，保留预览</button>
         <p class="small" id="executionHint" role="status"></p>
       </section>
+      <section id="outcome" hidden>
+        <strong>标记刚结束的真机任务</strong>
+        <div class="button-row">
+          <button type="button" data-outcome="success">成功</button>
+          <button type="button" data-outcome="failure">失败</button>
+        </div>
+      </section>
       <button class="primary" data-command="start" disabled>开始执行</button>
       <div class="button-row">
         <button data-command="pause" disabled>暂停</button>

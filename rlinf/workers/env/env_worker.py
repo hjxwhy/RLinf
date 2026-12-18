@@ -1719,11 +1719,30 @@ class EnvWorker(Worker):
     ) -> dict[str, torch.Tensor]:
         """Run one robot independently of the other env workers' lifetimes."""
         self._eval_client = EvalClient(
-            self._rank, key, rollout_rank, rollout_channel, input_channel
+            self._rank,
+            key,
+            rollout_rank,
+            rollout_channel,
+            input_channel,
+            obs_compression=self.obs_compression_cfg,
         )
+        recorder = None
         try:
             self.init_worker()
+            if self.cfg.runner.get("collect_robot_episodes", False):
+                from rlinf.data.storage.replay.robot import RobotRecorder
+
+                channel = Channel.connect("RobotEpisodes", None)
+                recorder = RobotRecorder(key, channel.put_nowait)
+                self._eval_client.on_timing = recorder.set_prediction
             for env in self.eval_env_list:
+                if recorder is not None:
+                    bind_recorder = get_env_attr(env, "bind_session_recorder")
+                    if bind_recorder is None:
+                        raise ValueError(
+                            "Collection requires an environment with execution feedback."
+                        )
+                    bind_recorder(recorder)
                 bind = get_env_attr(env, "bind_session_probe")
                 if bind is not None:
                     bind(self._eval_client.probe)
@@ -1732,8 +1751,12 @@ class EnvWorker(Worker):
             try:
                 await self.close_eval_envs()
             finally:
-                await self._eval_client.aclose()
-                self._eval_client = None
+                try:
+                    await self._eval_client.aclose()
+                    self._eval_client = None
+                finally:
+                    if recorder is not None:
+                        await asyncio.to_thread(recorder.close)
 
     @Worker.timer("evaluate")
     async def evaluate(
@@ -1942,9 +1965,7 @@ class EnvWorker(Worker):
             return None
         batch = self._build_rollout_input_data(output.to_dict())
         if self._eval_client is not None:
-            return self._eval_client.submit(
-                compress_obs(batch, self.obs_compression_cfg)
-            )
+            return self._eval_client.submit(batch)
         if until_done:
             batch["eval_until_done"] = True
         if epoch_done:

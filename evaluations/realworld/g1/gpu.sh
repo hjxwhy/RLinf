@@ -7,17 +7,38 @@ cd "$here/../../.."
 source "$here/cluster.env"
 
 usage() {
-    echo "Usage: gpu.sh --head-only | gpu.sh [--rtc] [--observe-only]"
+    echo "Usage: gpu.sh --head-only | gpu.sh [--robots 1|2] [--rtc | --collect] [--observe-only]"
+    echo "  --collect  Record executed episodes with dashboard labels."
 }
 
-for option in "$@"; do
-    case "$option" in
+robots=1
+flags=()
+collect=false
+head_only=false
+if [[ $# == 1 && $1 == --head-only ]]; then
+    head_only=true
+    shift
+fi
+while (( $# )); do
+    case "$1" in
         -h|--help) usage; exit 0 ;;
-        --head-only) if (( $# != 1 )); then usage >&2; exit 2; fi ;;
-        --rtc|--observe-only) ;;
+        --robots)
+            if [[ ${2:-} != 1 && ${2:-} != 2 ]]; then
+                echo "Expected --robots 1 or 2, got ${2:-no value}." >&2
+                exit 2
+            fi
+            robots=$2
+            shift ;;
+        --collect) collect=true ;;
+        --rtc|--observe-only) flags+=("$1") ;;
         *) usage >&2; exit 2 ;;
     esac
+    shift
 done
+if "$collect" && [[ " ${flags[*]} " == *" --rtc "* ]]; then
+    echo "--collect requires synchronous sessions. Omit --rtc." >&2
+    exit 2
+fi
 
 venv=${G1_GPU_VENV:-$HOME/codes/starVLA/.venv}
 if [[ ! -x "$venv/bin/python" || ! -s "$G1_TOKEN_FILE" ]]; then
@@ -32,8 +53,10 @@ export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}" MKL_NUM_THREADS=4 OMP_N
 export TOKENIZERS_PARALLELISM=false TORCH_HOME="$G1_RUNTIME_DIR/torch"
 export TRITON_CACHE_DIR="$G1_RUNTIME_DIR/triton" CUDA_CACHE_PATH="$G1_RUNTIME_DIR/cuda"
 
-if [[ ${1:-} == --head-only ]]; then
+if "$head_only"; then
+    # Keep a three-camera observation in one Ray RPC, even without compression.
     exec python -m ray.scripts.scripts start --head --block \
+        --system-config='{"max_direct_call_object_size":1572864,"task_rpc_inlined_bytes_limit":2097152}' \
         --node-ip-address="$G1_HEAD_IP" --port="$G1_HEAD_PORT" \
         --include-dashboard=false --dashboard-host=127.0.0.1 \
         --num-cpus=6 --num-gpus=1 --object-store-memory=1073741824 \
@@ -41,19 +64,41 @@ if [[ ${1:-} == --head-only ]]; then
         --disable-usage-stats
 fi
 
+backbone=${G1_BACKBONE_BACKEND:-vllm}
+if [[ "$backbone" != vllm && "$backbone" != eager ]]; then
+    echo "Expected G1_BACKBONE_BACKEND=vllm or eager, got $backbone." >&2
+    exit 2
+fi
+action_head_graph=${G1_ACTION_HEAD_GRAPH:-fp32}
+if [[ "$action_head_graph" != fp32 && "$action_head_graph" != tf32 ]]; then
+    echo "Expected G1_ACTION_HEAD_GRAPH=fp32 or tf32, got $action_head_graph." >&2
+    exit 2
+fi
+
+# The multi-robot launcher generates one hardware entry per rank with only node_rank.
+interfaces=("$G1_DDS_INTERFACE" "$G1_ROBOT_2_DDS_INTERFACE")
+hardware=()
+for ((i=0; i<robots; i++)); do
+    entry="cluster.node_groups.1.hardware.configs.$i"
+    hardware+=("++$entry.net=${interfaces[i]}" "++$entry.domain_id=0"
+               "++$entry.image_server=$G1_CAMERA_IP" "++$entry.image_port=$G1_CAMERA_PORT")
+done
+
 model_dir="$HOME/codes/starVLA/playground/Checkpoints/mmdit_pretrain_unitree_hangzhou_jidi_benchmark_emb_film_cotrain_unibot_only"
 checkpoint=${G1_CHECKPOINT:-$model_dir/checkpoints/steps_100000_model.safetensors}
 vlm=${G1_BASE_VLM:-$HOME/Documents/model/qwen3_vl_4b_full_er_2_with_action/checkpoint-20000}
 exec bash "$here/../start_rollout_server.sh" \
     --head "$G1_HEAD_IP:$G1_HEAD_PORT" --token-file "$RAY_AUTH_TOKEN_PATH" \
     --checkpoint "$checkpoint" --base-vlm "$vlm" \
-    --unnorm-key "${G1_UNNORM_KEY:-410_g1_without_ir_rec}" --robots 1 "$@" -- \
+    --unnorm-key "${G1_UNNORM_KEY:-410_g1_without_ir_rec}" --robots "$robots" "${flags[@]}" -- \
     env.eval.data_collection.enabled=false \
+    "++env.obs_compression={enable:true,codec:zstd_delta,level:1,xor_delta:false}" \
     env.eval.max_steps_per_rollout_epoch=108000 env.eval.max_episode_steps=null \
-    rollout.model.backbone_backend=eager \
-    rollout.model.action_head_graph=fp32 \
-    "cluster.node_groups.1.hardware.configs.0.net=$G1_DDS_INTERFACE" \
-    "cluster.node_groups.1.hardware.configs.0.image_server=$G1_CAMERA_IP" \
-    "cluster.node_groups.1.hardware.configs.0.image_port=$G1_CAMERA_PORT" \
+    "rollout.model.backbone_backend=$backbone" \
+    "rollout.model.vllm_python=$venv/bin/python" \
+    "rollout.model.action_head_graph=$action_head_graph" \
+    "${hardware[@]}" \
+    "++runner.collect_robot_episodes=$collect" \
+    ++rollout.batch_eval_requests=true \
     "env.eval.override_cfg.dashboard_port=$G1_DASHBOARD_PORT" \
     'env.eval.override_cfg.task_description=Observe the scene.'

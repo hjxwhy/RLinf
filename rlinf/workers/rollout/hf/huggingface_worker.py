@@ -59,7 +59,7 @@ from rlinf.scheduler import (
 from rlinf.utils.obs_compression import decompress_obs, infer_obs_batch_size
 from rlinf.utils.pinned_offload import pinned_offload_context
 from rlinf.utils.placement import HybridComponentPlacement
-from rlinf.workers.rollout.hf.eval_session import EvalSession
+from rlinf.workers.rollout.hf.eval_session import EvalSession, collect_session_batch
 from rlinf.workers.rollout.session_server.proxy import (
     EmbodiedInferRequest,
     EmbodiedInferResponse,
@@ -1690,11 +1690,58 @@ class MultiStepRolloutWorker(Worker):
         )
         return EmbodiedInferResponse(req_id=request.req_id, actions=actions)
 
+    def _predict_session_batch(
+        self, batch: list[EmbodiedInferRequest]
+    ) -> list[EmbodiedInferResponse]:
+        """Split a synchronous robot batch back into independent session replies."""
+        started = time.monotonic()
+        timings = {"batch_size": len(batch)}
+        fields = self._env_policy_fields(self.eval_layout, [0])
+        try:
+            actions = self._predict_eval_shards(
+                [request.obs for request in batch],
+                fields,
+                inference_timings=timings,
+                peer_ranks=[request.caller_rank for request in batch],
+            )
+            shards = split_batch_value(actions, [1] * len(batch))
+        except Exception as exc:
+            if len(batch) > 1:
+                # Isolate malformed observations so healthy peers still receive actions.
+                self.log_warning(f"Retrying robot batch individually after {exc!r}.")
+                return [self._predict_session_batch([req])[0] for req in batch]
+            self.log_error(
+                f"Robot inference failed for env {batch[0].caller_rank}: {exc!r}"
+            )
+            return [EmbodiedInferResponse(req_id=batch[0].req_id, error=str(exc))]
+
+        timings["inference_ms"] = (time.monotonic() - started) * 1000
+        responses = []
+        for request, shard in zip(batch, shards, strict=True):
+            metrics = timings.copy()
+            if request.queued_at is not None and self._cluster_node_rank == 0:
+                metrics["queue_ms"] = (started - request.queued_at) * 1000
+            responses.append(
+                EmbodiedInferResponse(
+                    req_id=request.req_id, actions=shard, timings=metrics
+                )
+            )
+        return responses
+
     async def _serve_eval_sessions(
         self, input_channel: Channel, output_channel: Channel
     ) -> None:
         requests = Channel.connect(input_channel.name, None)
         replies = Channel.connect(output_channel.name, None)
+        # RTC replans carry independent action prefixes and must run individually.
+        batch_requests = self.cfg.rollout.get(
+            "batch_eval_requests", False
+        ) and not self.cfg.runner.get("rtc", {}).get("enabled", False)
+        warmup = (
+            batch_requests
+            and self.cfg.env.eval.get("warmup_policy", False)
+            and self.per_node_eval_batch_size > 1
+        )
         if self.enable_offload:
             self.reload_model()
         try:
@@ -1703,8 +1750,47 @@ class MultiStepRolloutWorker(Worker):
                 session = self._eval_sessions.get(request.caller_rank)
                 if session is None or session.key != request.resp_key:
                     continue
+                if batch_requests:
+                    # The first request is synthetic when warmup_policy is enabled.
+                    # Capture both shapes before any dashboard can authorize execution.
+                    if warmup:
+                        try:
+                            for size in (1, 2):
+                                self._predict_eval_shards(
+                                    [request.obs] * size,
+                                    self._env_policy_fields(self.eval_layout, [0]),
+                                )
+                        except Exception as exc:
+                            self.log_warning(f"Robot batch warmup failed: {exc!r}")
+                        warmup = False
+
+                    batch = await collect_session_batch(
+                        request,
+                        self._eval_sessions,
+                        lambda: requests.get_nowait(key=self._rank),
+                    )
+                    if not batch:
+                        continue
+                    responses = self._predict_session_batch(batch)
+                    await asyncio.gather(
+                        *(
+                            replies.put(
+                                response, key=req.resp_key, async_op=True
+                            ).async_wait()
+                            for req, response in zip(batch, responses, strict=True)
+                        )
+                    )
+                    continue
+                started = time.monotonic()
                 try:
                     response = self._predict_eval_request(request, session)
+                    response.timings = {
+                        "inference_ms": (time.monotonic() - started) * 1000
+                    }
+                    if request.queued_at is not None and self._cluster_node_rank == 0:
+                        response.timings["queue_ms"] = (
+                            started - request.queued_at
+                        ) * 1000
                 except Exception as exc:
                     self.log_error(
                         f"Evaluation failed for env {request.caller_rank}: {exc!r}"
@@ -1934,9 +2020,14 @@ class MultiStepRolloutWorker(Worker):
         *,
         peer_ranks: list[int] | None = None,
         stage_id: int = 0,
+        inference_timings: dict[str, float] | None = None,
     ) -> torch.Tensor | ActionPayload:
         """Predict compatible eval shards while retaining their source identities."""
+        started = time.monotonic()
         shards = [decompress_obs(shard) for shard in shards]
+        if inference_timings is not None:
+            inference_timings["decode_ms"] = (time.monotonic() - started) * 1000
+            policy_fields = (*policy_fields, ("inference_timings", inference_timings))
         formats = self._group_indices(
             batch_format(shard.get("obs", shard)) for shard in shards
         )

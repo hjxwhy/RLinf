@@ -3206,6 +3206,9 @@ class _MemoryChannel:
         assert async_op is True
         return _ImmediateWork(self._queues[key].get())
 
+    def get_nowait(self, *, key: Any = "default_queue"):
+        return self._queues[key].get_nowait()
+
     def remove_key(self, key: Any = "default_queue", async_op: bool = False):
         queue = self._queues.pop(key, None)
         self.removed_keys.append(key)
@@ -3655,7 +3658,12 @@ def test_payload_writer_tensor_bytes_backpressure_and_flush_fail_fast():
     asyncio.run(run_fail_fast())
 
 
-def test_eval_session_routes_late_joiners_and_rejects_stale_messages(monkeypatch):
+@pytest.mark.parametrize(
+    "batch_requests,rtc", [(False, False), (True, False), (True, True)]
+)
+def test_eval_session_routes_late_joiners_and_rejects_stale_messages(
+    monkeypatch, batch_requests, rtc
+):
     from rlinf.envs.layout import EnvLayout
     from rlinf.workers.rollout.hf.eval_session import EvalClient
     from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
@@ -3670,6 +3678,13 @@ def test_eval_session_routes_late_joiners_and_rejects_stale_messages(monkeypatch
     server = object.__new__(MultiStepRolloutWorker)
     server._rank = 0
     server._eval_sessions = {}
+    server.cfg = OmegaConf.create(
+        {
+            "runner": {"rtc": {"enabled": rtc}},
+            "env": {"eval": {}},
+            "rollout": {"batch_eval_requests": batch_requests},
+        }
+    )
     server._evaluate_task = None
     server.enable_offload = False
     server.env_decoupled_mode = True
@@ -3689,14 +3704,23 @@ def test_eval_session_routes_late_joiners_and_rejects_stale_messages(monkeypatch
 
         async def check(client, value):
             states = torch.tensor([[value]])
+            metrics = {}
+            client.on_timing = lambda req_id, values: metrics.update(values)
             work = client.submit({"obs": {"states": states}})
             actions = await asyncio.wrap_future(work.future)
             torch.testing.assert_close(actions, states)
+            assert metrics["image_bytes"] == 0
+            assert 0 <= metrics["request_put_ms"] <= metrics["rtt_ms"]
+            return metrics
 
         try:
             a = await join(0, "A")
             b = await join(1, "B")
-            await asyncio.gather(check(a, 1), check(b, 2))
+            first = await asyncio.gather(check(a, 1), check(b, 2))
+            if batch_requests and not rtc:
+                assert [m["batch_size"] for m in first] == [2, 2]
+            else:
+                assert all("batch_size" not in m for m in first)
             old = next(req for _, req in requests.items if req.resp_key == "B")
             await server.close_eval_session(1, "B")
             await check(a, 3)

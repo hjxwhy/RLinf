@@ -28,11 +28,12 @@ compressed bytes). Decompression therefore needs no configuration and keeps no
 cross-message or cross-worker state, which keeps it robust to reordering and
 environment resets.
 
-Two backends are supported and imported lazily so they are only required when
+Codecs are imported lazily so they are only required when
 compression is actually enabled:
 
 * ``lz4`` - fastest, good ratio.
 * ``zstd`` - slightly slower, better ratio; ``level`` selects the effort.
+* ``zstd_delta`` - Zstandard with reversible row differences for camera images.
 
 An optional XOR-delta pre-pass (:func:`_xor_encode`) computes the byte-wise
 difference between consecutive frames along the batch axis. Parallel embodied
@@ -49,6 +50,9 @@ import torch
 
 # Reserved key marking a compressed-tensor payload inside an observation dict.
 _CODEC_KEY = "__obs_codec__"
+
+# Restart the predictor so decoding can add many rows in parallel.
+_ROW_BLOCK = 64
 
 _INSTALL_HINT = {
     "lz4": "pip install lz4",
@@ -99,12 +103,12 @@ def _get_backend(codec: str) -> Callable[..., Any]:
                 f"`env.obs_compression`."
             ) from exc
 
-        def _compress(raw: bytes, level: int) -> bytes:
+        def _compress(raw: np.ndarray, level: int) -> bytes:
             return lz4_frame.compress(raw, compression_level=level)
 
         return _compress, lz4_frame.decompress
 
-    if codec == "zstd":
+    if codec in ("zstd", "zstd_delta"):
         try:
             import zstandard
         except ImportError as exc:  # pragma: no cover - exercised via message
@@ -114,7 +118,7 @@ def _get_backend(codec: str) -> Callable[..., Any]:
                 f"`env.obs_compression`."
             ) from exc
 
-        def _compress(raw: bytes, level: int) -> bytes:
+        def _compress(raw: np.ndarray, level: int) -> bytes:
             return zstandard.ZstdCompressor(level=level).compress(raw)
 
         def _decompress(raw: bytes) -> bytes:
@@ -123,7 +127,7 @@ def _get_backend(codec: str) -> Callable[..., Any]:
         return _compress, _decompress
 
     raise ValueError(
-        f"Unknown observation compression codec {codec!r}; expected 'lz4' or 'zstd'."
+        f"Unknown observation compression codec {codec!r}; expected lz4, zstd or zstd_delta."
     )
 
 
@@ -135,13 +139,21 @@ def _encode_image(
     array = tensor.detach().cpu().numpy()
     use_xor = bool(xor_delta) and array.shape[0] > 1
     payload = _xor_encode(array) if use_xor else array
+    if codec == "zstd_delta":
+        # Subtraction wraps modulo 256. Keep each block's first row verbatim.
+        delta = np.empty(payload.shape, dtype=np.uint8)
+        np.subtract(
+            payload[..., 1:, :, :], payload[..., :-1, :, :], out=delta[..., 1:, :, :]
+        )
+        delta[..., ::_ROW_BLOCK, :, :] = payload[..., ::_ROW_BLOCK, :, :]
+        payload = delta
     return {
         _CODEC_KEY: codec,
         "shape": list(tensor.shape),
         "dtype": str(tensor.dtype).removeprefix("torch."),
         "device": str(tensor.device),
         "xor": use_xor,
-        "data": compress(np.ascontiguousarray(payload).tobytes(), level),
+        "data": compress(np.ascontiguousarray(payload), level),
     }
 
 
@@ -150,10 +162,18 @@ def _decode_image(marker: dict[str, Any]) -> torch.Tensor:
     _, decompress = _get_backend(marker[_CODEC_KEY])
     raw = decompress(marker["data"])
     np_dtype = np.dtype(marker["dtype"])
-    # `np.frombuffer` returns a read-only view; XOR decoding produces a fresh
-    # writable array, otherwise copy so the resulting tensor owns its memory.
     array = np.frombuffer(raw, dtype=np_dtype).reshape(marker["shape"])
-    array = _xor_decode(array) if marker["xor"] else array.copy()
+    # The byte buffer is read-only. Undo the spatial filter before batch XOR.
+    if marker[_CODEC_KEY] == "zstd_delta":
+        array = array.copy()
+        for row in range(1, min(array.shape[-3], _ROW_BLOCK)):
+            array[..., row::_ROW_BLOCK, :, :] += array[
+                ..., row - 1 : -1 : _ROW_BLOCK, :, :
+            ]
+    if marker["xor"]:
+        array = _xor_decode(array)
+    elif not array.flags.writeable:
+        array = array.copy()
     tensor = torch.from_numpy(array)
     # Restore the tensor to the device it was on before compression, mirroring
     # how uncompressed tensors are placed. Fall back to CPU when that device is
@@ -224,6 +244,19 @@ def decompress_obs(data: dict[str, Any]) -> dict[str, Any]:
 def is_compressed_image(value: Any) -> bool:
     """Return whether ``value`` is a compressed image marker from ``compress_obs``."""
     return isinstance(value, dict) and _CODEC_KEY in value
+
+
+def image_payload_bytes(data: dict[str, Any]) -> int:
+    """Count image bytes in a raw or compressed observation, excluding metadata."""
+    total = 0
+    for value in data.values():
+        if is_compressed_image(value):
+            total += len(value["data"])
+        elif isinstance(value, dict):
+            total += image_payload_bytes(value)
+        elif _is_image_tensor(value):
+            total += value.nbytes
+    return total
 
 
 def infer_obs_batch_size(obs_batch: dict[str, Any]) -> int:

@@ -198,7 +198,20 @@ function resetView(id) {
   $('preview').hidden = true;
 }
 
+for (const button of document.querySelectorAll('[data-outcome]')) {
+  button.onclick = async () => {
+    const episode = lastStatus.pending_episode;
+    try {
+      await post('outcome', button.dataset.outcome, {episode});
+      if (episode === lastStatus.pending_episode) $('outcome').hidden = true;
+    } catch {
+      $('message').textContent = '结果提交失败，请检查当前任务。';
+    }
+  };
+}
+
 function showStatus(s) {
+  $('outcome').hidden = !s.pending_episode;
   if (s.run_id !== runId) {
     resetView(s.run_id);
     lastStatus = null;

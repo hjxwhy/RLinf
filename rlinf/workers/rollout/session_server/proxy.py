@@ -109,6 +109,7 @@ class EmbodiedInferRequest:
     routing_key: Optional[int] = None
     caller_rank: Optional[int] = None
     rtc_request: RTCRequest | None = None
+    queued_at: float | None = None
 
 
 @dataclass(kw_only=True)
@@ -119,6 +120,7 @@ class EmbodiedInferResponse:
     actions: torch.Tensor | ActionPayload | None = None
     error: Optional[str] = None
     rtc_response: RTCActionResponse | None = None
+    timings: dict[str, float] | None = None
 
 
 class SessionProxy:
@@ -316,7 +318,8 @@ class ChannelSessionProxy(SessionProxy):
                 resp_key = request.resp_key
                 wire_request = request
             self._allocated_keys.add((endpoint.rank, resp_key))
-            put_remaining = deadline - time.monotonic()
+            put_started = time.monotonic()
+            put_remaining = deadline - put_started
             if put_remaining <= 0:
                 raise asyncio.TimeoutError(
                     f"Timed out sending EmbodiedInferRequest req_id={request.req_id!r}."
@@ -327,6 +330,7 @@ class ChannelSessionProxy(SessionProxy):
                 ).async_wait(),
                 timeout=put_remaining,
             )
+            put_ms = (time.monotonic() - put_started) * 1000
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -364,6 +368,9 @@ class ChannelSessionProxy(SessionProxy):
             raise RuntimeError(
                 f"Session server request failed (rank={endpoint.rank}): {response.error}"
             )
+        if response.timings is not None:
+            # The acknowledgement can overlap server work, so this is not one-way latency.
+            response.timings["request_put_ms"] = put_ms
         return response
 
     async def aclose(self) -> None:

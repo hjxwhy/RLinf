@@ -1321,7 +1321,7 @@ except ImportError:
 try:
     import zstandard  # noqa: F401
 
-    _CODECS.append("zstd")
+    _CODECS.extend(("zstd", "zstd_delta"))
 except ImportError:
     pass
 
@@ -1389,6 +1389,23 @@ def test_compress_decompress_is_lossless(codec, xor_delta):
 
     restored = decompress_obs(compressed)
     _assert_payload_equal(payload, restored)
+
+
+@pytest.mark.parametrize("height", [1, 64, 65, 130, 320])
+def test_camera_compression_preserves_views_and_byte_counts(height):
+    pytest.importorskip("zstandard")
+    frames = torch.randint(256, (1, 3, height, 80, 3), dtype=torch.uint8)
+    obs = {"main_images": frames[:, 0], "extra_view_images": frames[:, 1:, :, ::2]}
+    original = {k: v.clone() for k, v in obs.items()}
+    encoded = compress_obs(obs, _cfg(codec="zstd_delta", xor_delta=False))
+    assert obs_compression.image_payload_bytes(obs) == sum(
+        v.nbytes for v in obs.values()
+    )
+    assert obs_compression.image_payload_bytes(encoded) == sum(
+        len(v["data"]) for v in encoded.values()
+    )
+    _assert_payload_equal(original, obs)
+    _assert_payload_equal(original, decompress_obs(encoded))
 
 
 @requires_codec

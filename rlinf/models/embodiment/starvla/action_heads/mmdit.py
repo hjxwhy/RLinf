@@ -238,6 +238,21 @@ class MMDiTFlowmatchingActionHead(nn.Module):
             action_features = action_features + pos_embs
         return action_features
 
+    def _timestep(self, step: int) -> int:
+        return int(step / self.num_inference_timesteps * self.num_timestep_buckets)
+
+    def graph_modulations(
+        self, features: torch.Tensor, rtc: bool
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        """Prepare the fixed denoising schedule and the clean RTC timestep."""
+        shape = (len(features), self.action_horizon) if rtc else (len(features),)
+        return [
+            self.model.project_timestep(
+                torch.full(shape, self._timestep(step), device=features.device)
+            )
+            for step in range(self.num_inference_timesteps + int(rtc))
+        ]
+
     def sample(
         self,
         features: torch.Tensor,
@@ -246,6 +261,8 @@ class MMDiTFlowmatchingActionHead(nn.Module):
         encoder_attention_mask: torch.Tensor | None = None,
         prefix: torch.Tensor | None = None,
         committed: torch.Tensor | None = None,
+        modulations: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+        text_lengths: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
         """Euler-integrate free actions, holding each committed RTC step at clean time."""
         batch = features.shape[0]
@@ -259,21 +276,32 @@ class MMDiTFlowmatchingActionHead(nn.Module):
         actions = actions * mask
         if committed is not None:
             actions = torch.where(committed[None, :, None], prefix, actions) * mask
+        text = self.model.project_text(features)
         steps = self.num_inference_timesteps
         for step in range(steps):
-            time = int(step / steps * self.num_timestep_buckets)
+            time = self._timestep(step)
+            modulation = modulations[step] if modulations is not None else None
             if committed is None:
                 times = torch.full((batch,), time, device=device)
             else:
                 times = torch.where(committed, self.num_timestep_buckets, time)[
                     None
                 ].expand(batch, -1)
+                if modulation is not None:
+                    # The prefix length changes on replay. Text uses the last action's time.
+                    clean_action, clean_text = modulations[-1]
+                    modulation = (
+                        torch.where(committed[:, None], clean_action, modulation[0]),
+                        torch.where(committed[-1], clean_text, modulation[1]),
+                    )
             hidden = self.action_encoder(torch.cat([actions, mask], dim=-1), times)
             hidden = self._add_action_pos_embed(hidden, device)
             hidden = self._add_embodiment_embed(hidden, body)
             output = self.model(
                 hidden_states=hidden,
-                encoder_hidden_states=features,
+                projected_text=text,
+                modulation=modulation,
+                text_lengths=text_lengths,
                 encoder_attention_mask=encoder_attention_mask,
                 timestep=times,
             )

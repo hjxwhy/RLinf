@@ -8117,8 +8117,10 @@ def test_ur_gripper_reset_failure_only_holds_outstanding_target(monkeypatch, mov
                 env.reset()
             if moving:
                 assert _wait_until(
-                    lambda: control.commands
-                    and np.allclose(control.commands[-1][1][0], receive.pose)
+                    lambda: (
+                        control.commands
+                        and np.allclose(control.commands[-1][1][0], receive.pose)
+                    )
                 )
             else:
                 assert control.commands == []
@@ -8219,8 +8221,10 @@ def test_ur_reset_waits_for_the_configured_tcp_pose(
                 expected = receive_cls.instances[-1].pose
                 commands = control_cls.instances[-1].commands
                 assert _wait_until(
-                    lambda: commands
-                    and np.allclose(commands[-1][1][0], expected, atol=1e-7),
+                    lambda: (
+                        commands
+                        and np.allclose(commands[-1][1][0], expected, atol=1e-7)
+                    ),
                     timeout=1.0,
                 )
             control = control_cls.instances[-1]
@@ -8963,8 +8967,9 @@ def test_g1_restart_preserves_budget_and_recorded_actions(monkeypatch, tmp_path,
             else:
                 future = pool.submit(worker._evaluate, None, None, cooperative=True)
             assert _wait_until(
-                lambda: dashboard() is not None
-                and dashboard().status()["phase"] == "ready"
+                lambda: (
+                    dashboard() is not None and dashboard().status()["phase"] == "ready"
+                )
             )
             ui = dashboard()
 
@@ -9077,8 +9082,10 @@ def test_g1_exit_before_start_does_not_request_inference(monkeypatch, rtc, sessi
             env.request_stop()
 
 
-def test_g1_two_machine_launchers(tmp_path):
+def test_g1_two_machine_launchers(tmp_path, monkeypatch):
     """Check the Ray and evaluation arguments without starting either service."""
+    from hydra import compose, initialize_config_dir
+
     launchers = _ROOT / "evaluations/realworld/g1"
     binary = tmp_path / "bin"
     binary.mkdir()
@@ -9115,6 +9122,10 @@ def test_g1_two_machine_launchers(tmp_path):
         ).splitlines()
 
     head = launch("gpu.sh", "--head-only")
+    assert (
+        '--system-config={"max_direct_call_object_size":1572864,"task_rpc_inlined_bytes_limit":2097152}'
+        in head
+    )
     assert f"rank=0 token={tmp_path}/token" in head
     assert {"--head", "--block", "--node-ip-address=192.0.2.1", "--port=6379"} <= set(
         head
@@ -9130,7 +9141,74 @@ def test_g1_two_machine_launchers(tmp_path):
     assert "++runner.rtc.enabled=true" in rtc
     assert "env.eval.override_cfg.observe_only=true" in rtc
     assert f"rollout.model.model_path={checkpoint}" in rtc
-    assert "++runner.rtc.enabled=true" not in launch("gpu.sh")
+    monkeypatch.setenv("EMBODIED_PATH", str(_ROOT / "examples/embodiment"))
+
+    def evaluation(*args):
+        argv = launch("gpu.sh", *args)
+        name = argv.index("--config-name") + 1
+        with initialize_config_dir(
+            version_base=None, config_dir=argv[argv.index("--config-path") + 1]
+        ):
+            return compose(config_name=argv[name], overrides=argv[name + 1 :])
+
+    single = evaluation()
+    assert single.env.obs_compression.enable
+    assert single.env.obs_compression.codec == "zstd_delta"
+    assert not single.runner.rtc.enabled
+    assert single.rollout.model.backbone_backend == "vllm"
+    assert single.rollout.model.vllm_python == str(binary / "python")
+    assert single.rollout.model.action_head_graph == "fp32"
+    assert single.runner.eval_node_ranks == [1]
+    assert len(single.cluster.node_groups[1].hardware.configs) == 1
+    dual = evaluation("--rtc", "--robots", "2", "--observe-only")
+    assert dual.rollout.model.backbone_backend == "vllm"
+    assert dual.rollout.model.action_head_graph == "fp32"
+    assert dual.runner.rtc.enabled and dual.runner.enable_decoupled_mode
+    assert dual.runner.eval_node_ranks == [1, 2]
+    assert dual.cluster.num_nodes == 3
+    assert dual.cluster.component_placement.env.placement == "0-1"
+    assert dual.cluster.component_placement.rollout.placement == 0
+    assert dual.env.eval.total_num_envs == 2
+    assert dual.env.eval.override_cfg.observe_only
+    assert dual.env.eval.override_cfg.dry_run
+    collection = evaluation("--collect", "--robots", "2")
+    assert collection.rollout.model.backbone_backend == "vllm"
+    assert collection.runner.collect_robot_episodes
+    assert not single.runner.collect_robot_episodes
+    assert single.rollout.batch_eval_requests and collection.rollout.batch_eval_requests
+    assert not collection.runner.rtc.enabled
+    assert collection.cluster.num_nodes == 3
+    assert collection.env.obs_compression == single.env.obs_compression
+    assert collection.runner.eval_node_ranks == [1, 2]
+    assert collection.env.eval.override_cfg.dry_run
+    with pytest.raises(subprocess.CalledProcessError):
+        launch("gpu.sh", "--collect", "--rtc")
+    with pytest.raises(subprocess.CalledProcessError):
+        launch("gpu.sh", "--replay")
+    first, second = dual.cluster.node_groups[1].hardware.configs
+    assert (first.node_rank, first.net) == (1, "enx9c69d37c264d")
+    assert (second.node_rank, second.net) == (2, "enx9c69d38a75a7")
+    for robot in (first, second):
+        assert robot.domain_id == 0
+        assert (robot.image_server, robot.image_port) == ("192.168.123.164", 5555)
+    for args in (("--robots",), ("--robots", "3"), ("--robots", "2", "--head-only")):
+        with pytest.raises(subprocess.CalledProcessError):
+            launch("gpu.sh", *args)
+    env["G1_ACTION_HEAD_GRAPH"] = "tf32"
+    assert evaluation("--rtc").rollout.model.action_head_graph == "tf32"
+    assert (
+        evaluation("--collect", "--robots", "2").rollout.model.action_head_graph
+        == "tf32"
+    )
+    env["G1_ACTION_HEAD_GRAPH"] = "invalid"
+    with pytest.raises(subprocess.CalledProcessError):
+        launch("gpu.sh")
+    del env["G1_ACTION_HEAD_GRAPH"]
+    env["G1_BACKBONE_BACKEND"] = "eager"
+    assert evaluation().rollout.model.backbone_backend == "eager"
+    env["G1_BACKBONE_BACKEND"] = "unknown"
+    with pytest.raises(subprocess.CalledProcessError):
+        launch("gpu.sh")
     env["G1_ROBOT_IP"] = "192.0.2.3"
     with pytest.raises(subprocess.CalledProcessError):
         launch("join.sh")
@@ -9238,8 +9316,9 @@ def test_g1_dashboard_initial_pose_is_separate_from_inference(
                 return env.env.envs[0].get_wrapper_attr("dashboard")
 
             assert _wait_until(
-                lambda: dashboard() is not None
-                and dashboard().status()["phase"] == "ready"
+                lambda: (
+                    dashboard() is not None and dashboard().status()["phase"] == "ready"
+                )
             )
             ui = dashboard()
 
@@ -9430,6 +9509,11 @@ def test_g1_local_execution_requires_fresh_confirmation_and_prediction(
                 raise ConnectionError("simulated network loss")
 
         env.bind_session_probe(probe)
+        from rlinf.data.storage.replay.robot import RobotRecorder
+
+        records = []
+        recorder = RobotRecorder("g1", records.append)
+        env.bind_session_recorder(recorder)
         try:
             reset = pool.submit(env.reset)
 
@@ -9437,8 +9521,9 @@ def test_g1_local_execution_requires_fresh_confirmation_and_prediction(
                 return env.env.envs[0].get_wrapper_attr("dashboard")
 
             assert _wait_until(
-                lambda: dashboard() is not None
-                and dashboard().status()["phase"] == "ready"
+                lambda: (
+                    dashboard() is not None and dashboard().status()["phase"] == "ready"
+                )
             )
             ui = dashboard()
 
@@ -9605,8 +9690,31 @@ def test_g1_local_execution_requires_fresh_confirmation_and_prediction(
                 env.chunk_step(actions)
             assert g1_bench.stopped.is_set()
             assert len(g1_bench.sent) == 2
+            if interrupt == "disable":
+                episode = ui.status()["pending_episode"]
+                for run, ep, status in [
+                    ("expired", episode, 409),
+                    (ui.status()["run_id"], "other", 409),
+                    (ui.status()["run_id"], episode, 202),
+                    (ui.status()["run_id"], episode, 409),
+                ]:
+                    response = requests.post(
+                        ui.url + "/api/outcome",
+                        headers={"Origin": ui.url},
+                        json={"run_id": run, "episode": ep, "command": "success"},
+                        timeout=2,
+                    )
+                    assert response.status_code == status
         finally:
             env.request_stop()
+            recorder.close()
+        if interrupt == "disable":
+            chunk, label = records
+            assert label.success and label.episode == chunk.episode
+            np.testing.assert_array_equal(chunk.arrays["prediction"], (actions * 2)[0])
+            np.testing.assert_array_equal(
+                chunk.arrays["action.pivot"][0], g1_bench.sent[0]["action.pivot"]
+            )
 
 
 @pytest.mark.parametrize("change", ["instruction", "authorize"])
@@ -9689,8 +9797,9 @@ def test_g1_rtc_instruction_and_authorization_during_replan(
         try:
             future = pool.submit(worker._evaluate, None, None)
             assert _wait_until(
-                lambda: dashboard() is not None
-                and dashboard().status()["phase"] == "ready"
+                lambda: (
+                    dashboard() is not None and dashboard().status()["phase"] == "ready"
+                )
             )
             _apply_g1_instruction(dashboard(), "First instruction")
             requests.post(
@@ -10051,6 +10160,24 @@ def test_g1_requires_confirmation_and_stops_during_rollout_stall(g1_bench, tmp_p
         assert len(g1_bench.sent) == 1
 
 
+def test_g1_dashboard_disconnect_releases_domain_across_threads(g1_bench):
+    from filelock import Timeout
+
+    from rlinf.robotics import G1RobotConfig, build_robot
+
+    first = build_robot("UnitreeG1", config=G1RobotConfig(0))
+    second = build_robot("UnitreeG1", config=G1RobotConfig(0))
+    with ThreadPoolExecutor(1) as dashboard:
+        dashboard.submit(first.connect).result(timeout=2)
+        try:
+            with pytest.raises(Timeout):
+                second.connect()
+        finally:
+            first.disconnect()
+        second.connect()
+        second.disconnect()
+
+
 def test_g1_failed_connection_releases_dds(g1_bench):
     from rlinf.robotics import G1RobotConfig, build_robot
 
@@ -10195,18 +10322,48 @@ def test_g1_rtc_stops_before_repeating_mobile_base_velocity(
         assert len(g1_bench.inputs) == len(expected)
 
 
-def test_g1_eval_session_rejoin_isolates_rtc_history():
+def test_g1_session_batching_skips_stale_requests_and_idle_peers():
+    import asyncio
+
+    from rlinf.workers.rollout.hf.eval_session import EvalSession, collect_session_batch
+    from rlinf.workers.rollout.session_server.proxy import EmbodiedInferRequest
+
+    async def check():
+        sessions = {0: EvalSession("A"), 1: EvalSession("B")}
+        ready = asyncio.Queue()
+        a = EmbodiedInferRequest(req_id="1", mode="eval", caller_rank=0, resp_key="A")
+        b = EmbodiedInferRequest(req_id="2", mode="eval", caller_rank=1, resp_key="B")
+        ready.put_nowait(b)
+        assert await collect_session_batch(a, sessions, ready.get_nowait) == [a, b]
+        assert await collect_session_batch(b, sessions, ready.get_nowait) == [b]
+        ready.put_nowait(b)
+        sessions[1] = EvalSession("new")
+        assert await collect_session_batch(a, sessions, ready.get_nowait) == [a]
+        asyncio.get_running_loop().call_soon(sessions.pop, 0)
+        assert await collect_session_batch(a, sessions, ready.get_nowait) == []
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_g1_eval_session_rejoin_isolates_rtc_history(compressed):
     import asyncio
 
     from rlinf.data.schema.embodied_types import RTCRequest
     from rlinf.scheduler import AcceleratorType
+    from rlinf.utils.obs_compression import compress_obs
     from rlinf.workers.rollout.hf.rtc_huggingface_worker import (
         RTCMultiStepRolloutWorker,
     )
     from rlinf.workers.rollout.session_server.proxy import EmbodiedInferRequest
 
+    if compressed:
+        pytest.importorskip("zstandard")
+    image = torch.randint(256, (1, 65, 16, 3), dtype=torch.uint8)
+
     class Policy:
         def predict_action_batch(self, env_obs, mode, rtc_context):
+            torch.testing.assert_close(env_obs["main_images"], image)
             value = env_obs["states"]
             if rtc_context is not None:
                 torch.testing.assert_close(rtc_context.prev_model_actions, value - 1)
@@ -10228,7 +10385,10 @@ def test_g1_eval_session_rejoin_isolates_rtc_history():
             resp_key=key,
             mode="eval",
             rtc_request=RTCRequest(
-                obs={"states": torch.tensor([value])},
+                obs=compress_obs(
+                    {"states": torch.tensor([value]), "main_images": image},
+                    {"enable": compressed, "codec": "zstd_delta"},
+                ),
                 request_type="replan" if chunk else "bootstrap",
                 chunk_id=chunk,
             ),
@@ -10251,3 +10411,75 @@ def test_g1_eval_session_rejoin_isolates_rtc_history():
     predict(1, "B2", 20, 0)
     predict(0, "A", 3, 2)
     predict(1, "B2", 21, 1)
+
+
+@pytest.mark.parametrize("success", [True, False, None])
+def test_robot_session_replay(tmp_path, success):
+    from rlinf.data.storage.replay.robot import RobotOutcome, RobotRecorder, RobotReplay
+
+    replay = RobotReplay(tmp_path, "checkpoint")
+    replay.open("first", 2)
+    replay.open("peer", 1)
+    obs = {"state": {"proprio": np.zeros(35)}, "frames": {"rgb": np.zeros((2, 3, 3))}}
+    action = np.ones(40)
+    targets = {"action.left_arm": np.arange(7)}
+    recorder = RobotRecorder("first", replay.append)
+    for step in range(3):
+        if step % 2 == 0:
+            recorder.set_prediction(str(step), {"rtt_ms": 15.0})
+        after = {"state": {"proprio": np.full(35, step + 1)}, "frames": obs["frames"]}
+        recorder.record(obs, after, action, targets, "pick", 2, 30.0)
+        obs = after
+    episode = recorder.release()
+    if success is not None:
+        recorder.label(episode, success)
+    recorder.close()
+    replay.close("first")
+    replay.open("rejoin", 2)
+    replay.append(RobotOutcome("first", episode, True))
+    replay.append(RobotOutcome("rejoin", episode, True))
+    replay.close_all()
+    (path,) = tmp_path.glob("*/*/outcome.json")
+    full, tail = RobotReplay.read(path.parent)
+    assert full["request_id"] == "0" and tail["request_id"] == "2"
+    assert full["rtt_ms"] == 15
+    assert full["prediction"].shape == (2, 40)
+    assert not full["terminated"].any() and not full["truncated"].any()
+    assert tail["prediction"].shape == (1, 40)
+    assert (tail["state"] == 2).all() and (tail["next_state"] == 3).all()
+    assert tail["terminated"].tolist() == [success is not None]
+    assert tail["truncated"].tolist() == [success is None]
+    assert tail["rewards"].tolist() == [float(bool(success))]
+
+
+def test_robot_session_replay_drains_on_exit(tmp_path):
+    from uuid import uuid4
+
+    from rlinf.data.storage.replay.robot import (
+        RobotChunk,
+        RobotOutcome,
+        RobotReplay,
+        SessionBoundary,
+        receive_episodes,
+    )
+    from rlinf.scheduler import Channel
+
+    replay = RobotReplay(tmp_path, "checkpoint")
+    channel = Channel.create("RobotEpisodes", local=True)
+    with receive_episodes(channel, replay):
+        for rank in (1, 2):
+            key = str(rank)
+            episode = uuid4().hex
+            channel.put_nowait(SessionBoundary(key, rank))
+            channel.put_nowait(
+                RobotChunk(key, episode, 0, {"prediction": np.ones((1, 40))})
+            )
+            if rank == 1:
+                channel.put_nowait(RobotOutcome(key, episode, True))
+                channel.put_nowait(SessionBoundary(key))
+
+    chunks = [next(replay.read(p.parent)) for p in tmp_path.glob("*/*/outcome.json")]
+    assert sorted((c["rewards"].item(), c["truncated"].item()) for c in chunks) == [
+        (0, True),
+        (1, False),
+    ]

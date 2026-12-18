@@ -346,8 +346,11 @@ class G1Connection(Arm):
         cfg = self.config
         self._ik = WBC_IK
         with ExitStack() as stack:
+            # The dashboard can open the controller on a different thread from teardown.
             stack.enter_context(
-                FileLock(f"/tmp/rlinf-g1-{cfg.domain_id}.lock", timeout=0)
+                FileLock(
+                    f"/tmp/rlinf-g1-{cfg.domain_id}.lock", timeout=0, thread_local=False
+                )
             )
             self._robot = JointRobot(
                 net=cfg.net,

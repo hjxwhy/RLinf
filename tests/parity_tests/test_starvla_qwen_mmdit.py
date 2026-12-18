@@ -27,6 +27,7 @@ from omegaconf import OmegaConf
 
 from rlinf.data.schema.embodied_types import RTCGuidanceContext
 from rlinf.models import get_model
+from rlinf.scheduler import Worker
 
 
 def _random_rot6d(rng) -> np.ndarray:
@@ -164,12 +165,30 @@ def test_unitree_wbc_inference_matches_starvla(unitree_cfg):
 
 
 def test_unitree_action_graph_replays_fresh_observations(unitree_cfg):
-    """Check capture, replay and a changing RTC prefix against the local eager model."""
+    """Compare graph replay against eager for RTC and right-padded batches."""
     rng = np.random.default_rng(42)
     observations = [
         _policy_obs(dict(_make_obs(rng), instruction="Pick up the object."))
         for _ in range(4)
     ]
+    long_prompt = _policy_obs(
+        dict(_make_obs(rng), instruction="Put the object into the basket on the left.")
+    )
+    # The same padded shape can have different valid key lengths in each row.
+    for first, second in (
+        (observations[0], observations[1]),
+        (observations[0], long_prompt),
+        (long_prompt, observations[0]),
+        (observations[1], long_prompt),
+    ):
+        observations.append(
+            {
+                k: torch.cat([v, second[k]])
+                if isinstance(v, torch.Tensor)
+                else v + second[k]
+                for k, v in first.items()
+            }
+        )
     precision = torch.get_float32_matmul_precision()
 
     def run(graph):
@@ -177,7 +196,7 @@ def test_unitree_action_graph_replays_fresh_observations(unitree_cfg):
         policy = get_model(unitree_cfg).to("cuda").eval()
         outputs = []
         try:
-            for i, delay in enumerate((0, 0, 4, 2)):
+            for i, delay in enumerate((0, 0, 4, 2, 0, 0, 0, 0)):
                 context = None
                 if delay:
                     context = RTCGuidanceContext(
@@ -194,7 +213,18 @@ def test_unitree_action_graph_replays_fresh_observations(unitree_cfg):
                 assert result["guidance_applied"] == bool(delay)
                 outputs.append(result)
             if graph:
-                assert len(policy.model.action_model.graphs) == 1
+                action_model = policy.model.action_model
+                assert len(action_model.graphs) == 4
+                action_model.load_state_dict(action_model.state_dict())
+                assert not action_model.graphs
+                torch.manual_seed(713)
+                _, reloaded = policy.predict_action_batch(observations[0])
+                torch.testing.assert_close(
+                    reloaded["model_actions"],
+                    outputs[0]["model_actions"],
+                    rtol=0,
+                    atol=0,
+                )
             return torch.cat([out["model_actions"] for out in outputs])
         finally:
             policy.model.close()
@@ -277,6 +307,8 @@ def test_unitree_vllm_backbone_and_actions(unitree_cfg):
 
     reference, actions = run("eager")
     gc.collect()
+    # The vLLM subprocess needs the memory held by the eager allocator.
+    Worker.torch_platform.empty_cache()
     actual, predicted = run("vllm")
     for (ids, mask, h), (other_ids, other_mask, v) in zip(
         reference, actual, strict=True

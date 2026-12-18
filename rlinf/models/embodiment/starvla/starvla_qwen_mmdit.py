@@ -220,7 +220,10 @@ class QwenMMDiTPolicy(torch.nn.Module, BasePolicy):
         )
         delay = prefix.shape[1] if prefix is not None else 0
         out = self.model.predict_action(
-            examples=examples, action_prefix=prefix, inference_delay=delay
+            examples=examples,
+            action_prefix=prefix,
+            inference_delay=delay,
+            inference_timings=kwargs.get("inference_timings"),
         )
         normalized = torch.from_numpy(out["normalized_actions"])
         actions = torch.from_numpy(
@@ -249,13 +252,18 @@ class QwenMMDiTPolicy(torch.nn.Module, BasePolicy):
 
 
 class _GraphActionHead(torch.nn.Module):
-    """Replay singleton, unpadded action chunks with a dynamic RTC prefix."""
+    """Replay action batches or a single action chunk with a dynamic RTC prefix."""
 
     def __init__(self, head: torch.nn.Module, precision: str | None) -> None:
         super().__init__()
         self.head = head
         self.precision = precision
         self.graphs = {}
+        self.register_load_state_dict_post_hook(self._weights_loaded)
+
+    def _weights_loaded(self, module: torch.nn.Module, incompatible_keys: Any) -> None:
+        # Captured timestep projections contain values derived from the old weights.
+        self.graphs.clear()
 
     def _apply(self, fn, recurse=True):
         self.graphs = {}
@@ -276,7 +284,7 @@ class _GraphActionHead(torch.nn.Module):
         finally:
             torch.set_float32_matmul_precision(previous)
 
-    def _sample(self, inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    def _sample(self, inputs: dict[str, Any]) -> dict[str, torch.Tensor]:
         return {"actions": self.head.sample(**inputs)}
 
     def predict_action(
@@ -289,7 +297,7 @@ class _GraphActionHead(torch.nn.Module):
         action_prefix: torch.Tensor | None,
         inference_delay: int,
     ) -> torch.Tensor:
-        """Use the native padded sampler for batches with multiple observations."""
+        """Capture by prompt lengths so right padding stays outside attention."""
         from rlinf.utils.cuda_graph import (
             CUDAGraphManager,
             GraphCaptureSpec,
@@ -297,11 +305,7 @@ class _GraphActionHead(torch.nn.Module):
         )
 
         head = self.head
-        if (
-            vl_embs.device.type != "cuda"
-            or vl_embs.shape[0] != 1
-            or not encoder_attention_mask.all()
-        ):
+        if vl_embs.device.type != "cuda" or (vl_embs.shape[0] != 1 and inference_delay):
             return head.predict_action(
                 vl_embs,
                 action_mask=action_mask,
@@ -311,23 +315,34 @@ class _GraphActionHead(torch.nn.Module):
                 inference_delay=inference_delay,
             )
         if not self.graphs:
-            # StarVLA runs these projections under FP32 autocast. Convert once to
-            # avoid recasting the same BF16 weights on every denoising step.
-            for layer in head.model.transformer_blocks.modules():
-                if isinstance(layer, torch.nn.Linear):
-                    layer.float()
+            # Only the projections replayed at every step need resident FP32
+            # weights. The timestep projections run once during graph setup.
+            for block in head.model.transformer_blocks:
+                for module in (block.attn, block.action_mlp, block.txt_mlp):
+                    for layer in module.modules():
+                        if isinstance(layer, torch.nn.Linear):
+                            layer.float()
 
-        length = vl_embs.shape[1]
+        # Qwen right-pads each row. Reversing two prompts changes the KV slices.
+        lengths = tuple(encoder_attention_mask.sum(dim=1).tolist())
+        shape = (vl_embs.shape[1], lengths)
         inputs = {"features": vl_embs, "mask": action_mask, "body": body_type_ids}
-        if length not in self.graphs:
+        if shape not in self.graphs:
             manager = CUDAGraphManager(vl_embs.device, create_graph_pool=False)
 
             def capture(name: str, data: dict[str, torch.Tensor]) -> None:
+                # Keep schedule tensors alive with their graph, outside replay copies.
+                buffers = clone_tensor_tree(data)
+                buffers["modulations"] = head.graph_modulations(
+                    vl_embs, "committed" in data
+                )
+                if min(lengths) < vl_embs.shape[1]:
+                    buffers["text_lengths"] = lengths
                 manager.capture(
                     GraphCaptureSpec(
                         name=name,
                         func=self._sample,
-                        inputs=clone_tensor_tree(data),
+                        inputs=buffers,
                         external_inputs=set(data),
                         warmup_iters=1,
                     )
@@ -339,7 +354,7 @@ class _GraphActionHead(torch.nn.Module):
                 self._capture_precision(),
             ):
                 capture("regular", inputs)
-                if head.rtc and head.max_delay > 0:
+                if len(vl_embs) == 1 and head.rtc and head.max_delay > 0:
                     capture(
                         "rtc",
                         dict(
@@ -355,9 +370,9 @@ class _GraphActionHead(torch.nn.Module):
                     )
             if len(self.graphs) >= 4:
                 self.graphs.pop(next(iter(self.graphs)))
-            self.graphs[length] = manager
+            self.graphs[shape] = manager
 
-        manager = self.graphs[length]
+        manager = self.graphs[shape]
         if inference_delay:
             inputs["prefix"], inputs["committed"] = head.rtc_inputs(
                 action_prefix, inference_delay
@@ -417,6 +432,7 @@ class QwenMMDiT(torch.nn.Module):
         examples: list[dict],
         action_prefix: torch.Tensor | None,
         inference_delay: int,
+        inference_timings: dict[str, float] | None = None,
     ) -> dict[str, np.ndarray]:
         """Keep the temporary embedding hook and CUDA graph buffers exclusive through the CPU copy."""
         from PIL import Image
@@ -438,6 +454,14 @@ class QwenMMDiT(torch.nn.Module):
                 dtype=torch.float32,
                 device=device,
             )
+            profile = inference_timings is not None and device.type == "cuda"
+            if profile:
+                from rlinf.scheduler import Worker
+
+                start, middle, end = [
+                    Worker.torch_platform.Event(enable_timing=True) for _ in range(3)
+                ]
+                start.record()
             with torch.autocast(device.type, dtype=torch.bfloat16):
                 features = self.qwen_vl_interface(
                     **inputs,
@@ -446,6 +470,8 @@ class QwenMMDiT(torch.nn.Module):
                     output_hidden_states=True,
                     return_dict=True,
                 ).hidden_states[-1]
+            if profile:
+                middle.record()
             action_mask = torch.as_tensor(
                 np.stack([e["action_mask"] for e in examples]),
                 device=device,
@@ -463,7 +489,16 @@ class QwenMMDiT(torch.nn.Module):
                     action_prefix=action_prefix,
                     inference_delay=inference_delay,
                 )
-            return {"normalized_actions": actions.detach().cpu().numpy()}
+            if profile:
+                end.record()
+            result = actions.detach().cpu().numpy()
+            if profile:
+                # The host copy already waits for the stream containing both stages.
+                inference_timings.update(
+                    backbone_ms=start.elapsed_time(middle),
+                    action_head_ms=middle.elapsed_time(end),
+                )
+            return {"normalized_actions": result}
 
     def close(self) -> None:
         """Release captured graphs and any private vLLM engine."""

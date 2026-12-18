@@ -20,7 +20,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import gymnasium as gym
 import numpy as np
@@ -31,6 +31,9 @@ from rlinf.robotics.parts.arms.unitree_g1 import CAMERAS, STATE_FIELDS
 from rlinf.utils.logging import get_logger
 
 from .joint import G1JointEnv, Observation
+
+if TYPE_CHECKING:
+    from rlinf.data.storage.replay.robot import RobotRecorder
 
 
 def signals(source: str, fields: Mapping[str, np.ndarray]) -> dict[str, float]:
@@ -108,6 +111,22 @@ class G1DashboardWrapper(DashboardWrapper):
         self._probe: Callable[[], None] | None = None
         self._generation = ""
         self._budget: int | None = None
+        self._recorder: "RobotRecorder | None" = None
+
+    def bind_session_recorder(self, recorder: "RobotRecorder") -> None:
+        """Collect policy steps only during authorized physical execution."""
+        self._recorder = recorder
+
+    def begin_sync_chunk(self, size: int) -> None:
+        """Use the same chunk boundary for wrist interpolation and replay."""
+        self._chunk_size = size
+        self._joint.begin_sync_chunk(size)
+
+    def _release_episode(self) -> None:
+        if self._recorder is not None:
+            episode = self._recorder.release()
+            if episode is not None and self.dashboard is not None:
+                self.dashboard.update(pending_episode=episode)
 
     def bind_session_probe(self, probe: Callable[[], None]) -> None:
         """Require an independent rollout channel check during execution."""
@@ -146,6 +165,8 @@ class G1DashboardWrapper(DashboardWrapper):
             self._permit = ui.execution = ExecutionPermit(
                 cfg.command_timeout, self._probe
             )
+        if self._recorder is not None:
+            ui.on_outcome = self._recorder.label
         label_dashboard(ui)
         ui.update(
             title="G1 观测与预测",
@@ -213,6 +234,7 @@ class G1DashboardWrapper(DashboardWrapper):
                 self._joint.body.stop()
         self._generation = ""
         self._discard = True
+        self._release_episode()
 
     def _prepare_control(self, generation: str) -> bool:
         if not self._permit.prepare_hardware(generation):
@@ -267,6 +289,7 @@ class G1DashboardWrapper(DashboardWrapper):
 
     def _initialize_pose(self, returning: bool) -> bool:
         """Run a separate, operator-authorized trajectory while rollout is idle."""
+        self._release_episode()
         if returning:
             self._generation = ""
             self._discard = True
@@ -318,6 +341,7 @@ class G1DashboardWrapper(DashboardWrapper):
         self, generation: str
     ) -> tuple[Observation, float, bool, bool, dict[str, Any]]:
         """Drop the old chunk and request a new prediction from fresh feedback."""
+        self._release_episode()
         self._generation = ""
         self._discard = True
         if self._permit and self._permit.mode in ("holding", "handoff"):
@@ -349,11 +373,26 @@ class G1DashboardWrapper(DashboardWrapper):
             if generation != self._generation or self._discard:
                 return self._restart_prediction(generation)
             self._joint.policy_enabled = bool(generation)
+            started = time.monotonic()
             obs, reward, terminated, truncated, info = self.env.step(action)
             info["action_task"] = self._joint.task_description
             if not self._stopped.is_set():
                 self._steps += 1
                 targets, executed = self._joint.last_command
+                if self._recorder is not None:
+                    if executed and generation and not self._joint.body.dry_run:
+                        self.dashboard.update(pending_episode=None)
+                        self._recorder.record(
+                            self._last_obs,
+                            obs,
+                            action,
+                            targets,
+                            self._joint.task_description,
+                            self._chunk_size,
+                            (time.monotonic() - started) * 1000,
+                        )
+                    else:
+                        self._release_episode()
                 self._publish(
                     targets,
                     executed=executed,

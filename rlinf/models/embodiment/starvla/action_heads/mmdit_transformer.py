@@ -150,6 +150,8 @@ class QwenDoubleStreamAttnProcessor2_0:
         encoder_hidden_states_mask: torch.FloatTensor = None,
         attention_mask: Optional[torch.FloatTensor] = None,
         image_rotary_emb: Optional[torch.Tensor] = None,
+        text_lengths: tuple[int, ...] | None = None,
+        update_text: bool = True,
     ) -> torch.FloatTensor:
         if encoder_hidden_states is None:
             raise ValueError(
@@ -211,7 +213,23 @@ class QwenDoubleStreamAttnProcessor2_0:
         else:
             q, k, v = joint_query, joint_key, joint_value
 
-        if attention_mask is None:
+        if text_lengths is not None:
+            # Diffusers reads variable lengths back to the host, which breaks
+            # CUDA graph capture. Slice the same valid KV prefixes at capture.
+            joint_hidden_states = torch.cat(
+                [
+                    dispatch_attention_fn(
+                        q[i : i + 1],
+                        k[i : i + 1, : seq_action + length],
+                        v[i : i + 1, : seq_action + length],
+                        dropout_p=0.0,
+                        is_causal=False,
+                        backend=backend,
+                    )
+                    for i, length in enumerate(text_lengths)
+                ]
+            )
+        elif attention_mask is None:
             joint_hidden_states = dispatch_attention_fn(
                 q,
                 k,
@@ -245,7 +263,8 @@ class QwenDoubleStreamAttnProcessor2_0:
         if len(attn.to_out) > 1:
             action_attn_output = attn.to_out[1](action_attn_output)  # dropout
 
-        txt_attn_output = attn.to_add_out(txt_attn_output.contiguous())
+        if update_text:
+            txt_attn_output = attn.to_add_out(txt_attn_output.contiguous())
 
         return action_attn_output, txt_attn_output
 
@@ -323,19 +342,14 @@ class QwenImageTransformerBlock(nn.Module):
         self,
         hidden_states: torch.Tensor,
         encoder_hidden_states: torch.Tensor,
-        temb: torch.Tensor,
-        txt_temb: Optional[torch.Tensor] = None,
+        action_mod_params: torch.Tensor,
+        txt_mod_params: torch.Tensor,
+        update_text: bool = True,
         encoder_hidden_states_mask: Optional[torch.Tensor] = None,
         image_rotary_emb: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
         attention_mask: Optional[torch.Tensor] = None,
         joint_attention_kwargs: Optional[dict[str, Any]] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        action_mod_params = self.action_mod(temb)  # [B, 6*dim] or [B, H, 6*dim]
-
-        if txt_temb is None:
-            txt_temb = temb
-        txt_mod_params = self.txt_mod(txt_temb)  # [B, 6*dim]
-
         action_mod1, action_mod2 = action_mod_params.chunk(
             2, dim=-1
         )  # Each [B, (H,) 3*dim]
@@ -350,6 +364,7 @@ class QwenImageTransformerBlock(nn.Module):
         joint_attention_kwargs = joint_attention_kwargs or {}
         attn_output = self.attn(
             hidden_states=action_modulated,  # Image stream (will be processed as "sample")
+            update_text=update_text,
             encoder_hidden_states=txt_modulated,  # Text stream (will be processed as "context")
             encoder_hidden_states_mask=encoder_hidden_states_mask,
             attention_mask=attention_mask,
@@ -360,17 +375,19 @@ class QwenImageTransformerBlock(nn.Module):
         action_attn_output, txt_attn_output = attn_output
 
         hidden_states = hidden_states + action_gate1 * action_attn_output
-        encoder_hidden_states = encoder_hidden_states + txt_gate1 * txt_attn_output
 
         action_normed2 = self.action_norm2(hidden_states)
         action_modulated2, action_gate2 = self._modulate(action_normed2, action_mod2)
         action_mlp_output = self.action_mlp(action_modulated2)
         hidden_states = hidden_states + action_gate2 * action_mlp_output
 
-        txt_normed2 = self.txt_norm2(encoder_hidden_states)
-        txt_modulated2, txt_gate2 = self._modulate(txt_normed2, txt_mod2)
-        txt_mlp_output = self.txt_mlp(txt_modulated2)
-        encoder_hidden_states = encoder_hidden_states + txt_gate2 * txt_mlp_output
+        # Only the next block consumes the updated text stream.
+        if update_text:
+            encoder_hidden_states = encoder_hidden_states + txt_gate1 * txt_attn_output
+            txt_normed2 = self.txt_norm2(encoder_hidden_states)
+            txt_modulated2, txt_gate2 = self._modulate(txt_normed2, txt_mod2)
+            txt_mlp_output = self.txt_mlp(txt_modulated2)
+            encoder_hidden_states = encoder_hidden_states + txt_gate2 * txt_mlp_output
 
         if encoder_hidden_states.dtype == torch.float16:
             encoder_hidden_states = encoder_hidden_states.clip(-65504, 65504)
@@ -445,12 +462,35 @@ class DiT(ModelMixin, ConfigMixin):
         self.proj_out_1 = nn.Linear(self.inner_dim, 2 * self.inner_dim)
         self.proj_out_2 = nn.Linear(self.inner_dim, self.config.output_dim)
 
+    def project_text(self, features: torch.Tensor) -> torch.Tensor:
+        """Project the observation once for all denoising steps."""
+        return self.txt_in(self.txt_norm(features.contiguous()))
+
+    def project_timestep(
+        self, timestep: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute per-block modulation for one uniform graph timestep."""
+        temb = self.timestep_encoder(timestep)
+        text = temb[:, -1] if temb.ndim == 3 else temb
+        # Use the same projection shapes as inference, including the RTC horizon.
+        # All action positions have the same time here, so retain only one row.
+        action = torch.stack(
+            [block.action_mod(temb) for block in self.transformer_blocks]
+        )
+        if temb.ndim == 3:
+            action = action[:, :, :1].contiguous()
+        return action, torch.stack(
+            [block.txt_mod(text) for block in self.transformer_blocks]
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,  # Shape: (B, T, D)
-        encoder_hidden_states: torch.Tensor,  # Shape: (B, S, D)
+        projected_text: torch.Tensor,
         timestep: Optional[torch.LongTensor] = None,
         encoder_attention_mask: Optional[torch.Tensor] = None,
+        modulation: tuple[torch.Tensor, torch.Tensor] | None = None,
+        text_lengths: tuple[int, ...] | None = None,
     ):
         temb = self.timestep_encoder(timestep)
         # RTC assigns each action a timestep. Text uses the last uncommitted step.
@@ -460,9 +500,7 @@ class DiT(ModelMixin, ConfigMixin):
             txt_temb = temb
 
         hidden_states = hidden_states.contiguous()
-        encoder_hidden_states = encoder_hidden_states.contiguous()
-        encoder_hidden_states = self.txt_norm(encoder_hidden_states)
-        encoder_hidden_states = self.txt_in(encoder_hidden_states)
+        encoder_hidden_states = projected_text
 
         seq_txt = encoder_hidden_states.shape[1]
         seq_action = hidden_states.shape[1]
@@ -477,12 +515,18 @@ class DiT(ModelMixin, ConfigMixin):
             joint_mask = torch.cat([action_mask, txt_mask], dim=1)  # [B, S_act+S_txt]
             attention_mask = joint_mask[:, None, None, :]
 
-        for block in self.transformer_blocks:
+        for index, block in enumerate(self.transformer_blocks):
             encoder_hidden_states, hidden_states = block(
                 hidden_states,
                 encoder_hidden_states=encoder_hidden_states,
-                temb=temb,
-                txt_temb=txt_temb,
+                action_mod_params=block.action_mod(temb)
+                if modulation is None
+                else modulation[0][index],
+                txt_mod_params=block.txt_mod(txt_temb)
+                if modulation is None
+                else modulation[1][index],
+                update_text=index + 1 < len(self.transformer_blocks),
+                joint_attention_kwargs={"text_lengths": text_lengths},
                 image_rotary_emb=image_rotary_emb,
                 attention_mask=attention_mask,
             )

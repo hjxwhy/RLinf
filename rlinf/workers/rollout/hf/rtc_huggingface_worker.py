@@ -33,6 +33,7 @@ from rlinf.data.schema.embodied_types import (
 )
 from rlinf.envs import SupportedEnvType
 from rlinf.scheduler import Channel, ComponentPlacement, Worker
+from rlinf.utils.obs_compression import decompress_obs
 from rlinf.workers.rollout.hf.eval_session import EvalSession
 from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 from rlinf.workers.rollout.session_server.proxy import (
@@ -119,7 +120,7 @@ class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
 
         with torch.no_grad():
             actions, result = self.hf_model.predict_action_batch(
-                env_obs=rtc_request.obs,
+                env_obs=decompress_obs(rtc_request.obs),
                 mode="eval",
                 rtc_context=rtc_context,
             )
