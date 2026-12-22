@@ -292,7 +292,9 @@ class InMemoryArrowStore:
             }
             # All chunk indices are within the same episode — use local offsets.
             query_result = {
-                key: torch.stack(ep_ds.select([q - ep_start for q in q_idxs])[key])
+                key: torch.stack(
+                    list(ep_ds.select([q - ep_start for q in q_idxs])[key])
+                )
                 for key, q_idxs in query_indices.items()
                 if key in self._hf_features and key not in self._image_keys
             }

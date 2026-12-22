@@ -112,6 +112,59 @@ class LeRobotDatasetWriter:
         self._image_pool: Optional[ThreadPoolExecutor] = None
         self._pending_images: list[Future] = []
 
+    @staticmethod
+    def _collect_lerobot_image_keys(
+        frame: dict, prefix: str
+    ) -> dict[str, tuple[int, ...]]:
+        """Return ``{key: shape}`` for all frame keys matching *prefix*.
+
+        Matches both the bare ``prefix`` (e.g. ``wrist_image``) and indexed
+        variants (``wrist_image-0``, ``wrist_image-1``, …). The separator is a
+        hyphen, not ``/``: lerobot >= 0.3 rejects feature names containing
+        ``/`` in ``LeRobotDatasetMetadata.create``.
+        """
+        return {
+            k: tuple(frame[k].shape)
+            for k in frame
+            if (k == prefix or k.startswith(f"{prefix}-"))
+            and isinstance(frame[k], np.ndarray)
+            and frame[k].ndim == 3
+        }
+
+    def create_from_frame(
+        self,
+        path: str,
+        frame: dict[str, Any],
+        *,
+        robot_type: str,
+        fps: int,
+        streaming: bool = False,
+    ) -> None:
+        """Infer the dataset schema from its first frame."""
+        has_image = "image" in frame
+        options = (
+            {"image_writer_processes": 0, "image_writer_threads": 0}
+            if streaming
+            else {}
+        )
+        self.create(
+            repo_id=path,
+            robot_type=robot_type,
+            fps=fps,
+            image_shape=frame["image"].shape if has_image else None,
+            state_dim=int(frame["state"].shape[-1]),
+            action_dim=int(frame["actions"].shape[-1]),
+            has_image=has_image,
+            wrist_image_keys=self._collect_lerobot_image_keys(frame, "wrist_image"),
+            extra_view_image_keys=self._collect_lerobot_image_keys(
+                frame, "extra_view_image"
+            ),
+            has_intervene_flag="intervene_flag" in frame,
+            has_segment_id="segment_id" in frame,
+            has_intervention_mask="intervention_mask" in frame,
+            **options,
+        )
+
     def create(
         self,
         repo_id: str,
@@ -128,6 +181,7 @@ class LeRobotDatasetWriter:
         extra_view_image_keys: dict[str, tuple[int, ...]] | None = None,
         has_intervene_flag: bool = True,
         has_segment_id: bool = False,
+        has_intervention_mask: bool = False,
     ) -> None:
         """
         Create a new LeRobot dataset.
@@ -152,6 +206,7 @@ class LeRobotDatasetWriter:
                 extra-view camera(s).
             has_intervene_flag: Whether to include per-frame human-intervention
                 flag (bool, shape ``(1,)``) in auto-generated features.
+            has_intervention_mask: Include separate left and right intervention flags.
             has_segment_id: Whether to include per-frame ``segment_id``
                 (uint8, shape ``(1,)``) in auto-generated features. Used for
                 in-episode sub-task boundaries set by KeyboardStartEndWrapper.
@@ -193,6 +248,12 @@ class LeRobotDatasetWriter:
                     "dtype": "bool",
                     "shape": (1,),
                     "names": ["intervene_flag"],
+                }
+            if has_intervention_mask:
+                features["intervention_mask"] = {
+                    "dtype": "bool",
+                    "shape": (2,),
+                    "names": ["left", "right"],
                 }
             if has_segment_id:
                 features["segment_id"] = {

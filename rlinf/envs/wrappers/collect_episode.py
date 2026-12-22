@@ -32,16 +32,12 @@ import numpy as np
 import torch
 
 from rlinf.data.schema.embodied_types import LeRobotFrame
+from rlinf.data.storage.lerobot.formats import (
+    EPISODE_FORMATS,
+    resolve_export_formats,
+)
 from rlinf.envs.utils import get_env_attr
 from rlinf.utils.logging import get_logger
-
-#: Per-episode stores CollectEpisode writes, each into its own subdirectory.
-EPISODE_FORMATS = ("pickle_episode", "lerobot_dataset")
-#: Every store a collection run can write. The replay buffer is written by the
-#: real-robot collector, not by CollectEpisode.
-EXPORT_FORMATS = ("replay_buffer", *EPISODE_FORMATS)
-#: Earlier names of the episode formats, still accepted from older configs.
-_DEPRECATED_FORMATS = {"pickle": "pickle_episode", "lerobot": "lerobot_dataset"}
 
 # Bound the queue while covering the measured multi-second v2 episode save.
 # 240 three-view 640x480 RGB frames occupy about 633 MiB, not a whole episode.
@@ -49,45 +45,6 @@ _MAX_PENDING_FUTURES = 240
 
 
 _ID_DIR_RE = re.compile(r"^id_(\d+)$")
-
-
-def resolve_export_formats(value: Any) -> tuple[str, ...]:
-    """Resolve ``data_collection.export_format`` to the stores it selects.
-
-    Args:
-        value: One store name, or a list of them.
-
-    Returns:
-        The selected stores in the order given, without repeats.
-
-    Raises:
-        ValueError: If a name is unknown, or both episode formats are selected.
-    """
-    values = [value] if isinstance(value, str) else list(value)
-    selected: list[str] = []
-    for raw in values:
-        name = str(raw)
-        if name in _DEPRECATED_FORMATS:
-            get_logger().warning(
-                "export_format %r is deprecated; use %r.",
-                name,
-                _DEPRECATED_FORMATS[name],
-            )
-            name = _DEPRECATED_FORMATS[name]
-        if name not in EXPORT_FORMATS:
-            raise ValueError(
-                f"Unsupported export_format {raw!r}; expected one or more of "
-                f"{EXPORT_FORMATS}."
-            )
-        if name not in selected:
-            selected.append(name)
-    episode_formats = [name for name in selected if name in EPISODE_FORMATS]
-    if len(episode_formats) > 1:
-        raise ValueError(
-            "export_format can select replay_buffer plus one of "
-            f"{EPISODE_FORMATS}, but got {episode_formats}."
-        )
-    return tuple(selected)
 
 
 def _scan_existing_lerobot_shards(save_dir: str, rank: int) -> tuple[int, int]:
@@ -1082,54 +1039,18 @@ class CollectEpisode(gym.Wrapper):
         shard_id = self._next_shard_id
 
         if self._lerobot_writer.dataset is None:
-            first = first_frame
-            wrist_image_keys = self._collect_image_keys(first, "wrist_image")
-            extra_view_image_keys = self._collect_image_keys(first, "extra_view_image")
-            self._lerobot_writer.create(
-                repo_id=os.path.join(
-                    self.save_dir, f"rank_{self.rank}", f"id_{shard_id}"
-                ),
+            self._lerobot_writer.create_from_frame(
+                os.path.join(self.save_dir, f"rank_{self.rank}", f"id_{shard_id}"),
+                first_frame,
                 robot_type=self.robot_type,
                 fps=self.fps,
                 # Streaming writes its own images in this process, never in
                 # forked workers inheriting live camera/CAN descriptors. A
                 # batch export keeps the upstream writer.
-                **(
-                    {"image_writer_processes": 0, "image_writer_threads": 0}
-                    if self.streaming
-                    else {}
-                ),
-                image_shape=first["image"].shape if "image" in first else None,
-                state_dim=int(first["state"].shape[-1]),
-                action_dim=int(first["actions"].shape[-1]),
-                has_image="image" in first,
-                wrist_image_keys=wrist_image_keys,
-                extra_view_image_keys=extra_view_image_keys,
-                has_intervene_flag="intervene_flag" in first,
-                has_segment_id="segment_id" in first,
+                streaming=self.streaming,
             )
             self._next_shard_id = shard_id + 1
         return self._lerobot_writer
-
-    @staticmethod
-    def _collect_image_keys(
-        frame: dict[str, Any],
-        prefix: str,
-    ) -> dict[str, tuple[int, ...]]:
-        """Return ``{key: (H, W, C)}`` for all frame keys matching *prefix*.
-
-        Matches both the bare ``prefix`` (e.g. ``wrist_image``) and indexed
-        variants (``wrist_image-0``, ``wrist_image-1``, …). The separator is a
-        hyphen, not ``/``: lerobot >= 0.3 rejects feature names containing
-        ``/`` in ``LeRobotDatasetMetadata.create``.
-        """
-        return {
-            k: tuple(frame[k].shape)
-            for k in frame
-            if (k == prefix or k.startswith(f"{prefix}-"))
-            and isinstance(frame[k], np.ndarray)
-            and frame[k].ndim == 3
-        }
 
     def _write_lerobot_episode(self, ep_data: dict) -> None:
         with self._lerobot_lock:

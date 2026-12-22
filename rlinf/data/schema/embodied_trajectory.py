@@ -962,6 +962,12 @@ class LeRobotEpisodeAccumulator:
         for step in self._converter.convert(chunk):
             self._append_step(step)
 
+    def drain_pending_frames(self, env_index: int) -> list[LeRobotFrame]:
+        """Transfer frames to a streaming writer that owns the delayed episode label."""
+        state = self._states[env_index]
+        frames, state.frames = state.frames, []
+        return frames
+
     def drain_episodes(self) -> list[list[dict[str, Any]]]:
         """Return completed episodes and clear only the output queue."""
         episodes = self._episodes

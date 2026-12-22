@@ -20,7 +20,7 @@ cd /home/unitree/jensen/RLinf
 bash evaluations/realworld/g1/join.sh
 ```
 
-**3. GPU server, terminal B.** Once robot-1 joins, start the 100k checkpoint with RTC.
+**3. GPU server, terminal B.** Once robot-1 joins, load the default 50k checkpoint with RTC enabled.
 
 ```bash
 cd /home/jensen/codes/RLinf
@@ -64,6 +64,24 @@ Use the dashboard controls below to authorize execution. Release control or paus
 The server writes to `logs/<run>/episodes/<session>/<episode>/`. Each NPZ file contains the prediction, published command fields, feedback before and after each step, execution timing and camera views at both ends of the chunk. A feedback read confirms that the controller returned data after publication. It cannot establish that the robot reached the target. The server skips previews, initialization and return motions. If a worker disappears, only chunks received by the head survive.
 
 Read a finalized episode with `RobotReplay.read(path)` from `rlinf.data.storage.replay.robot`. Pass the directory containing `outcome.json`. The iterator returns variable-length chunks with per-step rewards and termination and truncation flags. The parent directory's `session.json` records the robot node rank and checkpoint path.
+
+### Collect DAgger episodes with PICO
+
+Use the same revision on both hosts. Once Ray is running, start the bridge on the robot PC and keep it open. Replace the example address with the headset's current IPv4 address. Set `G1_PICO_PYTHON` if your TeleVuer interpreter differs from `~/miniconda3/envs/tv/bin/python`.
+
+```bash
+bash evaluations/realworld/g1/pico.sh 192.168.123.106
+```
+
+On the GPU server, start inference with fixed weights. Install LeRobot in the GPU environment. If Ray on the robot uses a different checkout, set `G1_ROBOT_PYTHONPATH` on the GPU server to the updated repository path on the robot.
+
+```bash
+bash evaluations/realworld/g1/gpu.sh --pico
+```
+
+`--pico` includes `--collect` and requires synchronous execution feedback. Omit `--rtc` and `--observe-only`. Connect the headset to the bridge, enter VR and release both grips before using the dashboard below. Each grip takes over its arm independently. The trigger controls the gripper. Releasing both grips requests a new prediction from fresh observations.
+
+The GPU server keeps the NPZ files and writes one LeRobot shard per episode under `logs/<run>/online_lerobot/rank_0/id_<n>/`. Each executed step includes three pre-action views, state, the 40-dimensional command, `intervene_flag` and a left/right `intervention_mask`. Even brief corrections are recorded. Labeled episodes have `done` on the last frame. Unlabeled episodes keep `done` false throughout and `success` null in `outcome.json`. Its `lerobot` field gives the shard path relative to the run directory. Collection runs without training.
 
 ## Use the dashboard on each robot
 

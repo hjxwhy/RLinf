@@ -47,6 +47,10 @@ from rlinf.envs.policy_obs import PolicyObsSpec
 from rlinf.envs.utils import get_env_attr, get_rollout_info_receiver
 from rlinf.scheduler import Channel, Cluster, Worker, merge_batches
 from rlinf.utils.env_helpers import HistoryManager, SmoothInterveneController
+from rlinf.utils.env_helpers.smooth_intervene import (
+    hold_chunk_actions,
+    should_continue_smooth_intervene,
+)
 from rlinf.utils.nested_dict_process import (
     clone_nested_to_cpu,
     update_nested_cfg,
@@ -746,9 +750,25 @@ class EnvWorker(Worker):
         )
         env_info = {}
 
-        obs_list, _, chunk_terminations, chunk_truncations, infos_list = (
-            self.eval_env_list[stage_id].chunk_step(chunk_actions)
+        env = self.eval_env_list[stage_id]
+        collecting = self._eval_client is not None and self.cfg.runner.get(
+            "collect_robot_episodes", False
         )
+        while True:
+            obs_list, _, chunk_terminations, chunk_truncations, infos_list = (
+                env.chunk_step(chunk_actions)
+            )
+            # The recorder consumes each chunk locally until the operator lets go.
+            if (
+                not collecting
+                or self.should_stop
+                or not should_continue_smooth_intervene(
+                    infos_list[-1].get("intervene_flag"),
+                    chunk_terminations | chunk_truncations,
+                )
+            ):
+                break
+            chunk_actions = hold_chunk_actions(env, chunk_actions.shape[1])
         if isinstance(obs_list, (list, tuple)):
             extracted_obs = obs_list[-1] if obs_list else None
         if isinstance(infos_list, (list, tuple)):
@@ -1730,10 +1750,15 @@ class EnvWorker(Worker):
         try:
             self.init_worker()
             if self.cfg.runner.get("collect_robot_episodes", False):
-                from rlinf.data.storage.replay.robot import RobotRecorder
+                from rlinf.data.storage.replay.robot import LeRobotExport, RobotRecorder
 
                 channel = Channel.connect("RobotEpisodes", None)
-                recorder = RobotRecorder(key, channel.put_nowait)
+                recorder = RobotRecorder(
+                    key,
+                    channel.put_nowait,
+                    lerobot=LeRobotExport.from_eval(self.cfg.env.eval) is not None,
+                    obs_compression=self.obs_compression_cfg,
+                )
                 self._eval_client.on_timing = recorder.set_prediction
             for env in self.eval_env_list:
                 if recorder is not None:

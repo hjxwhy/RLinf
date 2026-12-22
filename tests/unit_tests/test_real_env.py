@@ -9094,6 +9094,7 @@ def test_g1_two_machine_launchers(tmp_path, monkeypatch):
         "#!/bin/bash\n"
         'echo "rank=$RLINF_NODE_RANK token=$RAY_AUTH_TOKEN_PATH"\n'
         'echo "dashboard=${RLINF_G1_LOCAL_DASHBOARD:-0}"\n'
+        'echo "pico=$RLINF_PICO_IP"\n'
         'printf "%s\\n" "$@"\n'
     )
     ip = binary / "ip"
@@ -9185,6 +9186,19 @@ def test_g1_two_machine_launchers(tmp_path, monkeypatch):
         launch("gpu.sh", "--collect", "--rtc")
     with pytest.raises(subprocess.CalledProcessError):
         launch("gpu.sh", "--replay")
+    assert collection.env.eval.data_collection.export_format == "pickle_episode"
+    env["G1_PICO_PYTHON"] = str(python)
+    assert "pico=192.0.2.3" in launch("pico.sh", "192.0.2.3")
+    env["G1_ROBOT_PYTHONPATH"] = "/home/robot/RLinf"
+    pico = evaluation("--pico", "--robots", "2")
+    assert pico.runner.collect_robot_episodes and pico.env.eval.override_cfg.pico
+    assert pico.env.eval.override_cfg.dry_run and not pico.runner.rtc.enabled
+    assert not pico.env.eval.data_collection.enabled
+    assert pico.env.eval.data_collection.export_format == "lerobot_dataset"
+    assert pico.cluster.node_groups[1].env_configs[0].node_ranks == "1-2"
+    for flag in ("--rtc", "--observe-only"):
+        with pytest.raises(subprocess.CalledProcessError):
+            launch("gpu.sh", "--pico", flag)
     first, second = dual.cluster.node_groups[1].hardware.configs
     assert (first.node_rank, first.net) == (1, "enx9c69d37c264d")
     assert (second.node_rank, second.net) == (2, "enx9c69d38a75a7")
@@ -9471,9 +9485,42 @@ def test_g1_dashboard_initial_pose_is_separate_from_inference(
             env.request_stop()
 
 
+@pytest.fixture
+def g1_pico(monkeypatch):
+    import zmq
+
+    from rlinf.envs.real.unitree_g1 import pico
+
+    monkeypatch.setenv("RLINF_G1_PICO", "1")
+    monkeypatch.setattr(pico, "_ENDPOINT", "inproc://g1-pico")
+    with zmq.Context.instance().socket(zmq.XPUB) as publisher:
+        publisher.bind(pico._ENDPOINT)
+        subscribed = False
+
+        def publish(left, right, trigger=0.0, age=0.0, x=0.0, y=0.0):
+            nonlocal subscribed
+            if not subscribed:
+                assert publisher.poll(1000) and publisher.recv() == b"\x01"
+                subscribed = True
+            a, b = np.eye(4), np.eye(4)
+            a[0, 3], b[1, 3] = x, y
+            publisher.send_json(
+                {
+                    "session": "pico",
+                    "time": time.monotonic() - age,
+                    "left": [a.tolist(), left, trigger],
+                    "right": [b.tolist(), right, 0],
+                }
+            )
+
+        yield publish
+
+
 @pytest.mark.parametrize(
     "interrupt",
     [
+        "pico",
+        "pico_lerobot",
         "pause",
         "disable",
         "timeout",
@@ -9487,15 +9534,23 @@ def test_g1_dashboard_initial_pose_is_separate_from_inference(
     ],
 )
 def test_g1_local_execution_requires_fresh_confirmation_and_prediction(
-    g1_bench, monkeypatch, interrupt
+    g1_bench, monkeypatch, interrupt, request, tmp_path
 ):
     import requests
 
     from rlinf.envs.real import RealWorldEnv
     from rlinf.robotics import G1RobotConfig
 
+    if interrupt in ("pico", "pico_lerobot"):
+        publish = request.getfixturevalue("g1_pico")
     monkeypatch.setenv("RLINF_G1_LOCAL_DASHBOARD", "1")
-    cfg = _g1_eval_cfg(monkeypatch).env.eval
+    config = _g1_eval_cfg(monkeypatch)
+    cfg = config.env.eval
+    if interrupt == "pico_lerobot":
+        pytest.importorskip("lerobot")
+        monkeypatch.delenv("RLINF_G1_PICO")
+        OmegaConf.update(cfg, "override_cfg.pico", True, force_add=True)
+        cfg.data_collection.export_format = "lerobot_dataset"
     cfg.override_cfg.dashboard_port = 0
     worker = SimpleNamespace(hardware_infos=[_robot_info(G1RobotConfig(0))])
     with (
@@ -9509,10 +9564,15 @@ def test_g1_local_execution_requires_fresh_confirmation_and_prediction(
                 raise ConnectionError("simulated network loss")
 
         env.bind_session_probe(probe)
-        from rlinf.data.storage.replay.robot import RobotRecorder
+        from rlinf.data.storage.replay.robot import (
+            LeRobotExport,
+            RobotRecorder,
+            RobotReplay,
+        )
 
         records = []
-        recorder = RobotRecorder("g1", records.append)
+        export = LeRobotExport.from_eval(cfg)
+        recorder = RobotRecorder("g1", records.append, lerobot=export is not None)
         env.bind_session_recorder(recorder)
         try:
             reset = pool.submit(env.reset)
@@ -9607,6 +9667,74 @@ def test_g1_local_execution_requires_fresh_confirmation_and_prediction(
                 assert execution_before_write == ["preview"]
                 assert not g1_bench.sent
                 permission("heartbeat", token, code=409)
+                return
+            if interrupt in ("pico", "pico_lerobot"):
+                publish(0, 0)
+                env.chunk_step(actions)
+                OmegaConf.update(
+                    config, "runner.collect_robot_episodes", True, force_add=True
+                )
+                config.rollout.model.num_action_chunks = 2
+                session = _g1_eval_worker(config, rtc=False)
+                session.eval_env_list = [env]
+                session.eval_prev_done = [torch.zeros(1, dtype=torch.bool)]
+                session._eval_client = SimpleNamespace(
+                    submit=lambda _: pytest.fail("unexpected inference")
+                )
+                # Feed new grip states at the hardware boundary without a second RPC.
+                grips = iter([(1, 0), (1, 0), (1, 0), (1, 1), (0, 1), (0, 1), (0, 0)])
+
+                def send(command):
+                    g1_bench.sent.append(command)
+                    if state := next(grips, None):
+                        publish(*state)
+
+                monkeypatch.setattr(g1_bench, "publish_action", send)
+                publish(1, 0)
+                output, _ = session.env_evaluate_step(actions * 2, 0)
+                assert output.env_infos["restart_policy"].all()
+                permission("disable")
+                assert _wait_until(lambda: len(records) == 5)
+                _, corrected, held, both, tail = records
+                if export is not None:
+                    from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
+
+                    replay = RobotReplay(tmp_path / "episodes", "test", export=export)
+                    replay.open("g1", 1)
+                    for event in records:
+                        replay.append(event)
+                    replay.close_all()
+                    archive = tmp_path / "online_lerobot/rank_0/id_0"
+                    assert (
+                        RollingLeRobotDataset.archived_shard_info(archive)["num_frames"]
+                        == 10
+                    )
+                    np.testing.assert_array_equal(
+                        held.arrays["executed_action"][:, 6:12], 2
+                    )
+                np.testing.assert_array_equal(
+                    corrected.arrays["prediction"], actions[0] * 2
+                )
+                np.testing.assert_array_equal(
+                    corrected.arrays["intervention_mask"], [[1, 0], [1, 0]]
+                )
+                for key in ("cam_left_high", "cam_left_wrist", "cam_right_wrist"):
+                    assert len(corrected.arrays[f"intervention.obs.{key}"]) == 2
+                for chunk in (held, both, tail):
+                    assert chunk.arrays["hold_chunk"]
+                    assert "request_id" not in chunk.arrays
+                np.testing.assert_array_equal(held.arrays["action.right_ee_rpy"], 2)
+                np.testing.assert_array_equal(held.arrays["action.right_gripper"], 2)
+                np.testing.assert_array_equal(
+                    both.arrays["intervention_mask"], [[1, 1], [0, 1]]
+                )
+                np.testing.assert_array_equal(
+                    tail.arrays["intervention_mask"], [[0, 1], [0, 0]]
+                )
+                np.testing.assert_array_equal(
+                    tail.arrays["action.left_ee_rpy"][:, 0], 1
+                )
+                assert len(g1_bench.sent) == 10
                 return
             env.chunk_step(actions * 2)
             assert ui.status()["execution"] == "active"
@@ -9828,6 +9956,83 @@ def test_g1_rtc_instruction_and_authorization_during_replan(
     )
     assert episode["truncated"][-1]
     assert episode["infos"][-1]["operator_truncated"]
+
+
+def test_g1_pico_independent_takeover_and_release(g1_bench, g1_pico):
+
+    from rlinf.envs.real.unitree_g1 import G1JointEnv
+    from rlinf.envs.real.unitree_g1.pico import PicoTakeover
+    from rlinf.robotics import G1RobotConfig
+
+    with G1JointEnv({}, None, _robot_info(G1RobotConfig(0)), 0) as env:
+        env.pico = PicoTakeover()
+        env.reset()
+        action = np.arange(40, dtype=np.float32)
+
+        def step(*args, **kwargs):
+            g1_pico(*args, **kwargs)
+            return env.step(action)[-1]
+
+        assert not step(0, 0)["intervention_mask"].any()
+        assert step(1, 0, x=0.5)["intervention_mask"].tolist() == [True, False]
+        targets = g1_bench.inputs[-1][0]
+        np.testing.assert_allclose(targets["action.left_ee_rpy"], [1, 2, 3, 0, 0, 0])
+        np.testing.assert_array_equal(targets["action.right_ee_rpy"], action[6:12])
+        assert step(1, 1, 0.05, x=0.51)["intervention_mask"].all()
+        targets = g1_bench.inputs[-1][0]
+        np.testing.assert_allclose(targets["action.left_ee_rpy"][0], 1.01)
+        np.testing.assert_allclose(targets["action.left_gripper"], [1.29])
+        np.testing.assert_array_equal(targets["action.pivot"], action[-7:])
+        info = step(0, 1, y=-0.02)
+        assert not info.get("restart_policy") and info[
+            "intervention_mask"
+        ].tolist() == [
+            False,
+            True,
+        ]
+        targets = g1_bench.inputs[-1][0]
+        np.testing.assert_allclose(targets["action.left_ee_rpy"][0], 1)
+        np.testing.assert_allclose(targets["action.right_ee_rpy"][1], 4.98)
+        env.begin_sync_chunk(2)
+        assert not step(0, 1, y=-0.02).get("restart_policy")
+        np.testing.assert_allclose(
+            g1_bench.inputs[-1][0]["action.right_ee_rpy"][1], 4.98
+        )
+        np.testing.assert_array_equal(action, np.arange(40))
+        assert step(0, 1, age=1)["fault_truncated"]
+        assert len(g1_bench.inputs) == 5
+        env.reset()
+        assert step(1, 0)["fault_truncated"]
+        env.reset()
+        step(0, 0)
+        step(1, 0)
+        assert step(1, 0, x=1)["fault_truncated"]
+
+
+def test_g1_pico_limits_delta_against_measured_feedback(g1_bench, g1_pico):
+    from rlinf.envs.real.unitree_g1 import G1JointEnv
+    from rlinf.envs.real.unitree_g1.pico import PicoTakeover
+    from rlinf.robotics import G1RobotConfig
+
+    with G1JointEnv({}, None, _robot_info(G1RobotConfig(0)), 0) as env:
+        env.pico = PicoTakeover()
+        env.reset()
+        env.begin_sync_chunk(30)
+        action = np.arange(40, dtype=np.float32)
+
+        def step(*args, **kwargs):
+            g1_pico(*args, **kwargs)
+            return env.step(action)[-1]
+
+        assert not step(0, 0)["fault_truncated"]
+        assert step(1, 0, x=0.0)["intervention_mask"].tolist() == [True, False]
+        # The mock feedback never moves. A PICO target 10 cm from that
+        # feedback must trip the 8 cm limit even though it moved 5 cm per tick.
+        assert not step(1, 0, x=0.05)["fault_truncated"]
+        assert env.last_command is not None
+        info = step(1, 0, x=0.10)
+        assert info["fault_truncated"]
+        assert "8 cm" in info["fault"]
 
 
 def test_g1_observe_only_rejects_writable_config():
@@ -10427,6 +10632,185 @@ def test_robot_session_replay(tmp_path, success):
     assert tail["terminated"].tolist() == [success is not None]
     assert tail["truncated"].tolist() == [success is None]
     assert tail["rewards"].tolist() == [float(bool(success))]
+
+
+def test_robot_replay_short_interventions(tmp_path):
+    from rlinf.data.storage.replay.robot import RobotRecorder, RobotReplay
+
+    replay = RobotReplay(tmp_path, "checkpoint")
+    replay.open("g1", 1)
+    obs = {"state": {"proprio": np.zeros(35)}, "frames": {"rgb": np.zeros((2, 2, 3))}}
+    masks = np.array([[0, 0], [1, 0], [1, 1], [0, 0], [0, 1]], dtype=bool)
+    mask = np.empty_like(masks[0])
+    with closing(RobotRecorder("g1", replay.append)) as recorder:
+        for i, hands in enumerate(masks):
+            mask[:] = hands
+            if i in (0, 4):
+                recorder.set_prediction(str(i), {})
+            obs["frames"]["rgb"].fill(i)
+            recorder.record(
+                obs,
+                obs,
+                np.ones(40),
+                {"action.left_gripper": np.array([i])},
+                "pick",
+                16,
+                30,
+                intervention_mask=mask,
+                end_chunk=i == 3,
+            )
+    replay.close_all()
+    (outcome,) = tmp_path.glob("*/*/outcome.json")
+    first, second = RobotReplay.read(outcome.parent)
+    np.testing.assert_array_equal(first["intervention_mask"], masks[:4])
+    np.testing.assert_array_equal(
+        np.flatnonzero(first["intervention_mask"].any(axis=1)), [1, 2]
+    )
+    np.testing.assert_array_equal(first["intervention.obs.rgb"][:, 0, 0, 0], [1, 2])
+    np.testing.assert_array_equal(first["action.left_gripper"][:, 0], [0, 1, 2, 3])
+    assert second["request_id"] == "4"
+    np.testing.assert_array_equal(second["intervention_mask"].any(axis=1), [True])
+    np.testing.assert_array_equal(second["intervention.obs.rgb"], 4)
+
+
+@pytest.mark.parametrize(
+    "first, second, expected",
+    [
+        (None, [1, 0], [[0, 0], [1, 0]]),
+        ([1, 0], None, [[1, 0], [0, 0]]),
+    ],
+)
+def test_robot_recorder_keeps_optional_masks_aligned(tmp_path, first, second, expected):
+    from rlinf.data.storage.replay.robot import RobotRecorder, RobotReplay
+
+    replay = RobotReplay(tmp_path, "checkpoint")
+    replay.open("g1", 1)
+    obs = {"state": {"proprio": np.zeros(35)}, "frames": {"rgb": np.zeros((2, 2, 3))}}
+    with closing(RobotRecorder("g1", replay.append)) as recorder:
+        for i, mask in enumerate((first, second)):
+            recorder.record(
+                obs,
+                obs,
+                np.ones(40),
+                {"action.left_gripper": np.array([i])},
+                "pick",
+                2,
+                30,
+                intervention_mask=None if mask is None else np.array(mask, bool),
+            )
+    replay.close_all()
+    (outcome,) = tmp_path.glob("*/*/outcome.json")
+    (chunk,) = RobotReplay.read(outcome.parent)
+    np.testing.assert_array_equal(chunk["intervention_mask"], expected)
+
+
+@pytest.mark.parametrize("success", [True, False, None])
+def test_g1_pico_lerobot_replay(tmp_path, success):
+    """Preserve a two-step correction across chunk boundaries and a partial tail."""
+    pytest.importorskip("lerobot")
+    import json
+
+    import pyarrow.parquet as pq
+    from PIL import Image
+
+    from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
+    from rlinf.data.storage.replay.robot import (
+        LeRobotExport,
+        RobotRecorder,
+        RobotReplay,
+    )
+    from rlinf.envs.real.unitree_g1.action_codec import executed_action
+
+    replay = RobotReplay(
+        tmp_path / "episodes",
+        "checkpoint",
+        export=LeRobotExport("main", "UnitreeG1", 30),
+    )
+    replay.open("robot", 1)
+    masks = np.array([[0, 0], [1, 0], [1, 1], [0, 0], [0, 0]], dtype=bool)
+
+    def obs(i):
+        return {
+            "state": {"proprio": np.full(35, i, np.float32)},
+            "frames": {
+                k: np.full((24, 32, 3), i + j * 10, np.uint8)
+                for j, k in enumerate(("main", "right", "left"))
+            },
+        }
+
+    compression = {"enable": True, "codec": "zstd_delta", "xor_delta": False}
+    with closing(
+        RobotRecorder("robot", replay.append, lerobot=True, obs_compression=compression)
+    ) as recorder:
+        for i, mask in enumerate(masks):
+            targets = {
+                "action.left_ee_rpy": np.full(6, i),
+                "action.right_ee_rpy": np.full(6, i + 10),
+                "action.left_gripper": np.array([1]),
+                "action.right_gripper": np.array([2]),
+                "action.lower_body": np.arange(15),
+                "action.pivot": np.arange(7),
+            }
+            recorder.record(
+                obs(i),
+                obs(i + 1),
+                np.full(40, -1),
+                targets,
+                "pick",
+                2,
+                30,
+                executed=executed_action(targets, 40),
+                intervention_mask=mask,
+                hold_chunk=i in (2, 3),
+            )
+        episode = recorder.release()
+        if success is not None:
+            recorder.label(episode, success)
+    replay.close_all()
+    (outcome,) = replay.root.glob("*/*/outcome.json")
+    metadata = json.loads(outcome.read_text())
+    assert metadata["success"] is success
+    archive = tmp_path / metadata["lerobot"]
+    assert archive == tmp_path / "online_lerobot/rank_0/id_0"
+    assert RollingLeRobotDataset.archived_shard_info(archive) == {
+        "num_episodes": 1,
+        "num_frames": 5,
+    }
+    table = pq.read_table(next((archive / "data").rglob("*.parquet")))
+
+    def column(name):
+        return np.array(table[name].to_pylist()).squeeze()
+
+    np.testing.assert_array_equal(column("state")[:, 0], np.arange(5))
+    np.testing.assert_array_equal(column("actions")[:, 0], np.arange(5))
+    np.testing.assert_array_equal(column("actions")[0, 26:33], [3, 5, 4, 0, 1, 2, 6])
+    np.testing.assert_array_equal(column("intervention_mask"), masks)
+    np.testing.assert_array_equal(column("intervene_flag"), masks.any(axis=1))
+    np.testing.assert_array_equal(column("is_success"), bool(success))
+    np.testing.assert_array_equal(column("done"), [False] * 4 + [success is not None])
+    for name, value in (
+        ("image", 2),
+        ("extra_view_image-0", 22),
+        ("extra_view_image-1", 12),
+    ):
+        image = Image.open(io.BytesIO(table[name][2].as_py()["bytes"]))
+        np.testing.assert_array_equal(np.asarray(image), value)
+    dataset = RollingLeRobotDataset(
+        root_dir=archive.parent.parent,
+        chunk_size=2,
+        in_memory_mode=True,
+        fps=30,
+        require_all_intervene=True,
+    )
+    staged = dataset.load_archived_shards_staged([archive])
+    assert dataset.publish_staged_resume_shards(staged) == (1, 5)
+    assert len(dataset) == 1 and dataset[0]["task"] == "pick"
+    np.testing.assert_array_equal(dataset[0]["actions"][:, 0], [1, 2])
+    first, held, tail = RobotReplay.read(outcome.parent)
+    assert held["hold_chunk"] and len(tail["state"]) == 1
+    np.testing.assert_array_equal(first["intervention.obs.main"], 1)
+    np.testing.assert_array_equal(held["intervention.obs.main"], 2)
+    assert "intervention.obs.main" not in tail
 
 
 def test_robot_session_replay_drains_on_exit(tmp_path):

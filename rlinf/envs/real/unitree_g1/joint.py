@@ -40,7 +40,13 @@ from rlinf.robotics.parts.arms.unitree_g1 import (
 from rlinf.scheduler import WorkerInfo
 from rlinf.utils.logging import get_logger
 
-from .action_codec import WristTransition, decode_action, hold_action
+from .action_codec import (
+    WristTransition,
+    decode_action,
+    hold_action,
+    write_wrist_action,
+)
+from .pico import PicoTakeover
 
 Observation = dict[str, dict[str, np.ndarray]]
 CONTROL_HZ = 30
@@ -59,6 +65,7 @@ class G1JointEnvConfig:
     is_dummy: bool = False
     dry_run: bool = True
     observe_only: bool = False
+    pico: bool = False
     dashboard_port: int = 8765
     operator_confirm_file: str | None = None
 
@@ -151,6 +158,14 @@ class G1JointEnv(G1PolicyEnv):
         self.policy_enabled = not self._interactive
         self.last_command: tuple[dict[str, np.ndarray], bool] | None = None
         self.sync_chunk = False
+        self.pico: PicoTakeover | None = None
+        if (
+            self._interactive
+            and not cfg.observe_only
+            and not cfg.is_dummy
+            and (cfg.pico or os.environ.get("RLINF_G1_PICO") == "1")
+        ):
+            self.pico = PicoTakeover()
         self._transition: WristTransition | None = None
         if not cfg.is_dummy:
             self._hardware = get_hardware_config(
@@ -206,6 +221,8 @@ class G1JointEnv(G1PolicyEnv):
             self._last_obs = {"state": {"proprio": state["proprio"]}, "frames": frames}
         if restart_clock:
             # A new episode or permission handoff starts from fresh feedback.
+            if self.pico is not None:
+                self.pico.reset()
             self.last_command = None
             self._transition = None
             self.sync_chunk = False
@@ -259,8 +276,8 @@ class G1JointEnv(G1PolicyEnv):
             self.request_stop()
             raise
 
-    def get_hold_action(self, fallback: np.ndarray | None = None) -> np.ndarray:
-        """Use current measurements even when the last policy target was moving."""
+    def get_measured_action(self, fallback: np.ndarray | None = None) -> np.ndarray:
+        """Hold measured FK poses, the feedback PICO takeover is checked against."""
         if self._last_obs is None:
             raise gym.error.ResetNeeded("Reset G1 before requesting a hold pose.")
         if self.config.is_dummy or self._interactive:
@@ -270,6 +287,13 @@ class G1JointEnv(G1PolicyEnv):
             state = self.body.read_proprio()
             height = self.body.height
         return hold_action(state, self.config.action_dim, height)
+
+    def get_hold_action(self, fallback: np.ndarray | None = None) -> np.ndarray:
+        """Hold the last commanded wrists and grippers while PICO owns them."""
+        action = self.get_measured_action(fallback)
+        if self.pico is not None and self.pico.active and self.last_command is not None:
+            write_wrist_action(action, self.last_command[0])
+        return action
 
     def apply_target(
         self, targets: dict[str, np.ndarray], *, fixed_waist: bool = False
@@ -303,6 +327,7 @@ class G1JointEnv(G1PolicyEnv):
         lead = self._next_tick - time.monotonic() - 1 / CONTROL_HZ
         if lead > 0:
             self._stopped.wait(lead)
+        intervention = None
         if not self._stopped.is_set():
             try:
                 targets = decode_action(
@@ -310,10 +335,23 @@ class G1JointEnv(G1PolicyEnv):
                 )
                 if self._transition is not None:
                     self._transition.apply(targets)
+                if self.pico is not None and self.policy_enabled:
+                    intervention = self.pico.apply(targets, self.get_measured_action())
                 self.apply_target(targets)
             except Exception as exc:
                 return self.step_result(fault=exc)
-        return self.step_result()
+        result = self.step_result()
+        if intervention is not None:
+            mask, released = intervention
+            info = result[-1]
+            info["intervention_mask"] = mask
+            if mask.any() and not info["fault_truncated"]:
+                corrected = action.copy()
+                write_wrist_action(corrected, targets)
+                info["intervene_action"] = corrected
+            if released:
+                info["restart_policy"] = True
+        return result
 
     def step_result(
         self, *, fault: Exception | None = None
@@ -338,6 +376,8 @@ class G1JointEnv(G1PolicyEnv):
     def close(self) -> None:
         """Stop the publisher before releasing DDS and camera resources."""
         self.request_stop()
+        if self.pico is not None:
+            self.pico.close()
         self._resources.close()
         if self._robot is not None:
             self._robot.disconnect()

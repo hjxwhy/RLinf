@@ -20,6 +20,7 @@ from rlinf.data.storage.lerobot.compat import (
 )
 from rlinf.data.storage.lerobot.paths import (
     default_hf_lerobot_home,
+    next_lerobot_shard_id,
     resolve_lerobot_dataset_root,
     resolve_lerobot_repo_id,
 )
@@ -30,6 +31,7 @@ __all__ = [
     "add_frame_to_dataset",
     "episode_boundaries",
     "default_hf_lerobot_home",
+    "next_lerobot_shard_id",
     "resolve_lerobot_dataset_root",
     "resolve_lerobot_repo_id",
 ]

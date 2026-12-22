@@ -338,19 +338,6 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         if self.dataset.is_ready():
             self._ensure_lerobot_loader()
 
-    @staticmethod
-    def _collect_lerobot_image_keys(
-        frame: dict, prefix: str
-    ) -> dict[str, tuple[int, ...]]:
-        """Return ``{key: shape}`` for all frame keys matching *prefix*."""
-        return {
-            k: tuple(frame[k].shape)
-            for k in frame
-            if (k == prefix or k.startswith(f"{prefix}-"))
-            and isinstance(frame[k], np.ndarray)
-            and frame[k].ndim == 3
-        }
-
     def _ensure_lerobot_loader(self) -> None:
         with self._lerobot_loader_lock:
             if self._lerobot_loader is not None:
@@ -418,31 +405,12 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         from rlinf.data.storage.lerobot import LeRobotDatasetWriter
 
         writer = LeRobotDatasetWriter()
-        first = pending_episodes[0][0]
-        wrist_image_keys = self._collect_lerobot_image_keys(first, "wrist_image")
-        extra_view_image_keys = self._collect_lerobot_image_keys(
-            first, "extra_view_image"
-        )
-        writer.create(
-            repo_id=archive_path,
-            robot_type=OmegaConf.select(
-                self.cfg,
-                "algorithm.dagger.online_lerobot.robot_type",
-                default="panda",
-            ),
-            fps=int(
-                OmegaConf.select(
-                    self.cfg, "algorithm.dagger.online_lerobot.fps", default=10
-                )
-            ),
-            image_shape=first["image"].shape if "image" in first else None,
-            state_dim=int(first["state"].shape[-1]),
-            action_dim=int(first["actions"].shape[-1]),
-            has_image="image" in first,
-            wrist_image_keys=wrist_image_keys,
-            extra_view_image_keys=extra_view_image_keys,
-            has_intervene_flag="intervene_flag" in first,
-            has_segment_id="segment_id" in first,
+        cfg = self._online_lerobot_cfg()
+        writer.create_from_frame(
+            archive_path,
+            pending_episodes[0][0],
+            robot_type=cfg.get("robot_type", "panda"),
+            fps=int(cfg.get("fps", 10)),
         )
         for ep_frames in pending_episodes:
             writer.add_episode(ep_frames)

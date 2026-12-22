@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,19 @@ from huggingface_hub.constants import HF_HOME
 from omegaconf import DictConfig, ListConfig
 
 _DEFAULT_LEROBOT_HOME = Path(HF_HOME) / "lerobot"
+_ID_DIR_RE = re.compile(r"^id_(\d+)(?:\.partial)?$")
+
+
+def next_lerobot_shard_id(rank_dir: Path) -> int:
+    """Return the next unused ``id_<n>`` index, including partial shards."""
+    if not rank_dir.is_dir():
+        return 0
+    ids = [
+        int(match.group(1))
+        for entry in rank_dir.iterdir()
+        if (match := _ID_DIR_RE.match(entry.name))
+    ]
+    return max(ids, default=-1) + 1
 
 
 def default_hf_lerobot_home() -> Path:

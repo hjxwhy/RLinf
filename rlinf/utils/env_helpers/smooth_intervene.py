@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
 import torch
 from omegaconf import DictConfig, OmegaConf
 
@@ -40,6 +41,22 @@ def should_continue_smooth_intervene(
     if intervene_flags is None:
         return False
     return bool(intervene_flags[:, -1].any().item()) and not bool(dones.any().item())
+
+
+def get_hold_actions(env: Any, fallback: Any = None) -> np.ndarray:
+    """Return the environment's per-env hold actions as float32."""
+    getter = get_env_attr(env, "get_hold_actions")
+    if not callable(getter):
+        raise ValueError(
+            "smooth_intervene requires the env to expose get_hold_actions()"
+        )
+    return np.asarray(getter(fallback), dtype=np.float32)
+
+
+def hold_chunk_actions(env: Any, num_action_chunks: int) -> np.ndarray:
+    """Expand the environment's hold action across a full chunk."""
+    hold = get_hold_actions(env)
+    return np.repeat(hold[:, None, :], num_action_chunks, axis=1)
 
 
 class SmoothInterveneController:
@@ -165,13 +182,9 @@ class SmoothInterveneController:
         obs: dict,
     ) -> PolicyInput:
         """Build a self-contained request for a chunk without model inference."""
-        get_hold_actions = get_env_attr(env, "get_hold_actions")
-        if not callable(get_hold_actions):
-            raise ValueError(
-                "smooth_intervene requires the env to expose get_hold_actions()"
-            )
         hold_actions = torch.as_tensor(
-            get_hold_actions(self._fallback_actions(stage_id)), dtype=torch.float32
+            get_hold_actions(env, self._fallback_actions(stage_id)),
+            dtype=torch.float32,
         )
         expected_shape = (self.num_envs_per_stage, self.action_dim)
         if tuple(hold_actions.shape) != expected_shape:

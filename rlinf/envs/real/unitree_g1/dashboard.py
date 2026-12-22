@@ -30,6 +30,7 @@ from rlinf.envs.visualization.execution import ExecutionPermit
 from rlinf.robotics.parts.arms.unitree_g1 import CAMERAS, STATE_FIELDS
 from rlinf.utils.logging import get_logger
 
+from .action_codec import executed_action
 from .joint import G1JointEnv, Observation
 
 if TYPE_CHECKING:
@@ -112,6 +113,7 @@ class G1DashboardWrapper(DashboardWrapper):
         self._generation = ""
         self._budget: int | None = None
         self._recorder: "RobotRecorder | None" = None
+        self._hold_chunk = False
 
     def bind_session_recorder(self, recorder: "RobotRecorder") -> None:
         """Collect policy steps only during authorized physical execution."""
@@ -162,6 +164,10 @@ class G1DashboardWrapper(DashboardWrapper):
         cfg = self._joint.config
         self._instruction_revision = 0
         if not cfg.observe_only and not cfg.is_dummy and self._probe:
+            if self._joint.pico is not None and self._recorder is None:
+                raise ValueError(
+                    "PICO takeover requires a synchronous --collect session."
+                )
             self._permit = ui.execution = ExecutionPermit(
                 cfg.command_timeout, self._probe
             )
@@ -169,7 +175,9 @@ class G1DashboardWrapper(DashboardWrapper):
             ui.on_outcome = self._recorder.label
         label_dashboard(ui)
         ui.update(
-            title="G1 观测与预测",
+            title="G1 · PICO 接管采集"
+            if self._joint.pico is not None
+            else "G1 观测与预测",
             mode_label="推理预览",
             source="模拟观测" if cfg.is_dummy else "G1 实时观测",
             server="RLinf Rollout",
@@ -359,6 +367,9 @@ class G1DashboardWrapper(DashboardWrapper):
 
     def on_action_chunk_begin(self) -> None:
         """Activate the instruction that produced this chunk, including delayed RTC replies."""
+        self._hold_chunk = self._joint.pico is not None and self._joint.pico.active
+        if self._hold_chunk:
+            return
         self._instruction_revision, self._joint.task_description = (
             self._next_instruction
         )
@@ -390,13 +401,21 @@ class G1DashboardWrapper(DashboardWrapper):
                             self._joint.task_description,
                             self._chunk_size,
                             (time.monotonic() - started) * 1000,
+                            executed=executed_action(targets, action.size)
+                            if self._recorder.lerobot
+                            else None,
+                            intervention_mask=info.get("intervention_mask"),
+                            hold_chunk=self._hold_chunk,
+                            end_chunk=info.get("restart_policy", False),
                         )
                     else:
                         self._release_episode()
                 self._publish(
                     targets,
                     executed=executed,
-                    raw=action if self._joint.sync_chunk else None,
+                    raw=action
+                    if self._joint.sync_chunk and not self._hold_chunk
+                    else None,
                 )
         except Exception as exc:
             return self._joint.step_result(fault=exc)

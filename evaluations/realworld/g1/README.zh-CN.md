@@ -20,7 +20,7 @@ cd /home/unitree/jensen/RLinf
 bash evaluations/realworld/g1/join.sh
 ```
 
-**3. GPU 服务器，终端 B**。等 robot-1 加入后，加载 100k 权重并启用 RTC。
+**3. GPU 服务器，终端 B**。等 robot-1 加入后，加载默认的 50k 权重并启用 RTC。
 
 ```bash
 cd /home/jensen/codes/RLinf
@@ -64,6 +64,24 @@ bash evaluations/realworld/g1/gpu.sh --robots 2 --collect
 服务器把数据写入 `logs/<run>/episodes/<session>/<episode>/`。每个 NPZ 文件保存模型预测、实际下发的指令、每步前后的状态反馈、执行耗时和动作块首尾的相机图像。下发后读到反馈只能说明控制器返回了数据，不能据此判断机器人是否到位。预览、初始化和回位动作都不计入。worker 突然离线时，服务器只能保留已收到的动作块。
 
 数据目录中出现 `outcome.json` 后，从 `rlinf.data.storage.replay.robot` 导入 `RobotReplay`，将该目录传给 `RobotReplay.read(path)`。迭代器按实际执行长度返回动作块，每步都带有奖励、终止和截断标记。上一级目录的 `session.json` 记录机器人节点编号和 checkpoint 路径。
+
+### 用 PICO 接管并保存 DAgger 数据
+
+两端使用同一版代码。Ray 已启动时，在机器人上用头显当前的 IPv4 地址启动桥接服务，保持终端打开。示例地址需要按实际情况替换。默认使用 `~/miniconda3/envs/tv/bin/python`，可用 `G1_PICO_PYTHON` 指定安装了 TeleVuer 的解释器。
+
+```bash
+bash evaluations/realworld/g1/pico.sh 192.168.123.106
+```
+
+在 GPU 服务器上启动固定权重推理。该环境需要安装 LeRobot。若机器人上的 Ray 使用另一份代码，可在 GPU 端设置 `G1_ROBOT_PYTHONPATH` 指向机器人上更新后的仓库。
+
+```bash
+bash evaluations/realworld/g1/gpu.sh --pico
+```
+
+`--pico` 已包含 `--collect`，不支持 `--rtc` 或 `--observe-only`。头显连接桥接服务并进入 VR 后，先松开两侧握把，再按下文操作控制台。左右握把独立接管对应手臂，扳机控制夹爪。两侧都松开时，模型根据最新观测重新推理。
+
+GPU 端保留 NPZ，并按每段一个分片写入 `logs/<run>/online_lerobot/rank_0/id_<n>/`。每个执行帧包含动作前的三路图像和状态、40 维指令、`intervene_flag` 和按左右手排列的 `intervention_mask`。短暂纠正也会保存。标注后末帧的 `done` 为真，未标注退出时整段的 `done` 为假，`outcome.json` 中的 `success` 为 `null`。`outcome.json` 的 `lerobot` 字段给出相对本次运行目录的分片路径。采集不会启动训练。
 
 ## 在机器人上操作
 

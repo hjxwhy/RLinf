@@ -186,6 +186,7 @@ class G1Bench:
         return {
             **targets,
             "action.pivot": pivot,
+            "action.lower_body": measurements["current_lower_body"],
             "action.left_arm": arm[:7],
             "action.right_arm": arm[7:],
             "action.tau": np.full(14, np.nan if self.failure == "tau" else torque),

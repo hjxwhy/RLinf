@@ -22,6 +22,7 @@ from queue import SimpleQueue
 
 from rlinf.config import use_eval_sessions
 from rlinf.data.storage.replay.robot import (
+    LeRobotExport,
     RobotReplay,
     SessionBoundary,
     receive_episodes,
@@ -191,6 +192,7 @@ class EmbodiedEvalRunner:
         replay = RobotReplay(
             Path(self.cfg.runner.logger.log_path) / "episodes",
             self.cfg.rollout.model.model_path,
+            export=LeRobotExport.from_eval(self.cfg.env.eval),
         )
         self.logger.info(f"Saving robot episodes in {replay.root}.")
         channel = Channel.create("RobotEpisodes", node_rank=0, maxsize=32)

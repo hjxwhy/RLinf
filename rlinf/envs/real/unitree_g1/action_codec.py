@@ -72,6 +72,35 @@ def decode_action(
     return targets
 
 
+_HANDS = ("left", "right")
+
+
+def write_wrist_action(action: np.ndarray, targets: Action) -> None:
+    """Write the wrist and gripper slots shared by every G1 action layout."""
+    for i, side in enumerate(_HANDS):
+        action[6 * i : 6 * i + 6] = targets[f"action.{side}_ee_rpy"]
+        action[12 + i] = targets[f"action.{side}_gripper"][0]
+
+
+def executed_action(targets: Action, width: int) -> np.ndarray:
+    """Encode the solved wrist, gripper and pivot commands in the rollout layout.
+
+    WBC does not command leg angles directly. Its leg slots carry the lower
+    body feedback used by the solver, never the policy's unused predictions.
+    """
+    action = np.empty(width, np.float32)
+    write_wrist_action(action, targets)
+    if width != 14:
+        pivot = targets["action.pivot"]
+        action[-7:] = pivot
+        if width == 40:
+            action[14:26] = targets["action.lower_body"][:12]
+            action[26:29] = pivot[[3, 5, 4]]
+            action[29:32] = pivot[:3]
+            action[32] = pivot[-1]
+    return action
+
+
 def hold_action(state: np.ndarray, width: int, height: float) -> np.ndarray:
     """Hold measured FK poses and Dex1 positions with zero base velocity."""
     action = np.zeros(width, np.float32)

@@ -7,13 +7,15 @@ cd "$here/../../.."
 source "$here/cluster.env"
 
 usage() {
-    echo "Usage: gpu.sh --head-only | gpu.sh [--robots 1|2] [--rtc | --collect] [--observe-only]"
+    echo "Usage: gpu.sh --head-only | gpu.sh [--robots 1|2] [--rtc | --collect | --pico] [--observe-only]"
+    echo "  --pico     Enable PICO takeover and collect NPZ and LeRobot episodes."
     echo "  --collect  Record executed episodes with dashboard labels."
 }
 
 robots=1
 flags=()
 collect=false
+pico=false
 head_only=false
 if [[ $# == 1 && $1 == --head-only ]]; then
     head_only=true
@@ -30,6 +32,7 @@ while (( $# )); do
             robots=$2
             shift ;;
         --collect) collect=true ;;
+        --pico) pico=true; collect=true ;;
         --rtc|--observe-only) flags+=("$1") ;;
         *) usage >&2; exit 2 ;;
     esac
@@ -40,10 +43,19 @@ if "$collect" && [[ " ${flags[*]} " == *" --rtc "* ]]; then
     exit 2
 fi
 
+if "$pico" && [[ " ${flags[*]} " == *" --observe-only "* ]]; then
+    echo "--pico requires execution feedback. Omit --observe-only." >&2
+    exit 2
+fi
+
 venv=${G1_GPU_VENV:-$HOME/codes/starVLA/.venv}
 if [[ ! -x "$venv/bin/python" || ! -s "$G1_TOKEN_FILE" ]]; then
     echo "Expected GPU Python at $venv/bin/python and a Ray token at $G1_TOKEN_FILE." >&2
     exit 1
+fi
+# The split GPU installation keeps Ray outside the StarVLA environment.
+if [[ -z ${G1_GPU_PYTHONPATH+x} && -d "$G1_RUNTIME_DIR/eval-cleanup/deps/ray" ]]; then
+    G1_GPU_PYTHONPATH="$G1_RUNTIME_DIR/eval-cleanup/deps:$HOME/codes/starVLA"
 fi
 export PATH="$venv/bin:$PATH" PYTHONPATH="$PWD${G1_GPU_PYTHONPATH:+:$G1_GPU_PYTHONPATH}"
 export RAY_AUTH_MODE=token RAY_AUTH_TOKEN_PATH
@@ -76,14 +88,22 @@ fi
 # The multi-robot launcher generates one hardware entry per rank with only node_rank.
 interfaces=("$G1_DDS_INTERFACE" "$G1_ROBOT_2_DDS_INTERFACE")
 hardware=()
+if "$pico"; then
+    hardware+=("++env.eval.override_cfg.pico=true" "env.eval.data_collection.export_format=lerobot_dataset")
+fi
+if [[ -n ${G1_ROBOT_PYTHONPATH:-} ]]; then
+    ranks=1
+    [[ $robots == 2 ]] && ranks=1-2
+    hardware+=("++cluster.node_groups.1.env_configs=[{node_ranks:$ranks,env_vars:[{PYTHONPATH:'$G1_ROBOT_PYTHONPATH'}]}]")
+fi
 for ((i=0; i<robots; i++)); do
     entry="cluster.node_groups.1.hardware.configs.$i"
     hardware+=("++$entry.net=${interfaces[i]}" "++$entry.domain_id=0"
                "++$entry.image_server=$G1_CAMERA_IP" "++$entry.image_port=$G1_CAMERA_PORT")
 done
 
-model_dir="$HOME/codes/starVLA/playground/Checkpoints/mmdit_pretrain_unitree_hangzhou_jidi_benchmark_emb_film_cotrain_unibot_only"
-checkpoint=${G1_CHECKPOINT:-$model_dir/checkpoints/steps_100000_model.safetensors}
+model_dir="$HOME/codes/starVLA/playground/Checkpoints/mmdit_unitree_410_replay_cotrain_brainco_50k"
+checkpoint=${G1_CHECKPOINT:-$model_dir/final_model/model.safetensors}
 vlm=${G1_BASE_VLM:-$HOME/Documents/model/qwen3_vl_4b_full_er_2_with_action/checkpoint-20000}
 exec bash "$here/../start_rollout_server.sh" \
     --head "$G1_HEAD_IP:$G1_HEAD_PORT" --token-file "$RAY_AUTH_TOKEN_PATH" \
