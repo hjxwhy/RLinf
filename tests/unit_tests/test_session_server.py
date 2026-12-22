@@ -3206,9 +3206,6 @@ class _MemoryChannel:
         assert async_op is True
         return _ImmediateWork(self._queues[key].get())
 
-    def get_nowait(self, *, key: Any = "default_queue"):
-        return self._queues[key].get_nowait()
-
     def remove_key(self, key: Any = "default_queue", async_op: bool = False):
         queue = self._queues.pop(key, None)
         self.removed_keys.append(key)
@@ -3658,18 +3655,19 @@ def test_payload_writer_tensor_bytes_backpressure_and_flush_fail_fast():
     asyncio.run(run_fail_fast())
 
 
-@pytest.mark.parametrize(
-    "batch_requests,rtc", [(False, False), (True, False), (True, True)]
-)
-def test_eval_session_routes_late_joiners_and_rejects_stale_messages(
-    monkeypatch, batch_requests, rtc
-):
+@pytest.fixture
+def eval_session_server(monkeypatch):
     from rlinf.envs.layout import EnvLayout
-    from rlinf.workers.rollout.hf.eval_session import EvalClient
     from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
-    from rlinf.workers.rollout.session_server.proxy import EmbodiedInferResponse
 
-    requests = _MemoryChannel(name="requests")
+    class Requests(_MemoryChannel):
+        gets = 0
+
+        def get(self, **kwargs):
+            self.gets += 1
+            return super().get(**kwargs)
+
+    requests = Requests(name="requests")
     replies = _MemoryChannel(name="replies")
     channels = {ch.name: ch for ch in (requests, replies)}
     monkeypatch.setattr(
@@ -3678,11 +3676,12 @@ def test_eval_session_routes_late_joiners_and_rejects_stale_messages(
     server = object.__new__(MultiStepRolloutWorker)
     server._rank = 0
     server._eval_sessions = {}
+    server.decoupled_inflight_get_tasks = {}
     server.cfg = OmegaConf.create(
         {
-            "runner": {"rtc": {"enabled": rtc}},
+            "runner": {"rtc": {"enabled": False}},
             "env": {"eval": {}},
-            "rollout": {"batch_eval_requests": batch_requests},
+            "rollout": {"batch_eval_requests": True, "batch_window_ms": 10000},
         }
     )
     server._evaluate_task = None
@@ -3694,6 +3693,30 @@ def test_eval_session_routes_late_joiners_and_rejects_stale_messages(
         OmegaConf.create({"env_type": "real", "total_num_envs": 1}), 1, "env.eval"
     )
     server.predict = lambda env_obs, **kwargs: (env_obs["states"], {})
+
+    return server, requests, replies
+
+
+@pytest.mark.parametrize(
+    "batch_requests,rtc,window_ms",
+    [
+        (False, False, 10000),
+        (True, False, 10000),
+        (True, False, 0),
+        (True, True, 10000),
+    ],
+)
+def test_eval_session_routes_late_joiners_and_rejects_stale_messages(
+    eval_session_server, batch_requests, rtc, window_ms
+):
+    from rlinf.workers.rollout.hf.eval_session import EvalClient
+    from rlinf.workers.rollout.session_server.proxy import EmbodiedInferResponse
+
+    # A full batch or a lone session must finish before the 10 s window expires.
+    server, requests, replies = eval_session_server
+    server.cfg.runner.rtc.enabled = rtc
+    server.cfg.rollout.batch_eval_requests = batch_requests
+    server.cfg.rollout.batch_window_ms = window_ms
 
     async def run():
         await server.ensure_evaluate_service(requests, replies, sessions=True)
@@ -3718,7 +3741,8 @@ def test_eval_session_routes_late_joiners_and_rejects_stale_messages(
             b = await join(1, "B")
             first = await asyncio.gather(check(a, 1), check(b, 2))
             if batch_requests and not rtc:
-                assert [m["batch_size"] for m in first] == [2, 2]
+                expected = 2 if window_ms else 1
+                assert [m["batch_size"] for m in first] == [expected, expected]
             else:
                 assert all("batch_size" not in m for m in first)
             old = next(req for _, req in requests.items if req.resp_key == "B")
@@ -3737,6 +3761,69 @@ def test_eval_session_routes_late_joiners_and_rejects_stale_messages(
         finally:
             await server.stop_evaluate_service()
         assert not server._eval_sessions
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+def test_eval_session_serves_idle_peer_after_partial_batch(eval_session_server):
+    from rlinf.workers.rollout.hf.eval_session import EvalClient
+
+    server, requests, replies = eval_session_server
+    server.cfg.rollout.batch_window_ms = 3
+
+    async def run():
+        await server.ensure_evaluate_service(requests, replies, sessions=True)
+        await server.open_eval_session(0, "A")
+        await server.open_eval_session(1, "B")
+        try:
+            # B only sends after A has already received its action.
+            for rank, key in enumerate(("A", "B")):
+                client = EvalClient(rank, key, 0, requests, replies)
+                states = torch.tensor([[rank]])
+                work = client.submit({"obs": {"states": states}})
+                actions = await asyncio.wrap_future(work.future)
+                torch.testing.assert_close(actions, states)
+                await client.aclose()
+            assert [r.timings["batch_size"] for _, r in replies.items] == [1, 1]
+        finally:
+            await server.stop_evaluate_service()
+        assert not server.decoupled_inflight_get_tasks
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+def test_eval_session_reconnect_during_batch_keeps_valid_peer(eval_session_server):
+    from rlinf.workers.rollout.session_server.proxy import EmbodiedInferRequest
+
+    server, requests, replies = eval_session_server
+
+    async def run():
+        await server.open_eval_session(0, "A")
+        await server.open_eval_session(1, "B")
+        await server.ensure_evaluate_service(requests, replies, sessions=True)
+
+        async def send(rank, key):
+            req = EmbodiedInferRequest(
+                req_id=key,
+                mode="eval",
+                caller_rank=rank,
+                resp_key=key,
+                obs={"obs": {"states": torch.tensor([[rank]])}},
+            )
+            await requests.put(req, key=0).async_wait()
+
+        try:
+            await send(0, "A")
+            while requests.gets < 2:
+                await asyncio.sleep(0)
+            await server.close_eval_session(0, "A")
+            await server.open_eval_session(0, "A2")
+            await send(1, "B")
+            response = await replies.get(key="B").async_wait()
+            assert response.timings["batch_size"] == 1
+            assert [key for key, _ in replies.items] == ["B"]
+        finally:
+            await server.stop_evaluate_service()
 
     asyncio.run(asyncio.wait_for(run(), timeout=5))
 

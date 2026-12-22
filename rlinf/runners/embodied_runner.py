@@ -297,6 +297,15 @@ class EmbodiedRunner:
             self.logger.warning(f"Rollout offload failed during error unwind: {exc!r}")
 
     def evaluate(self):
+        decoupled = self.session_server is None and self.cfg.runner.get(
+            "enable_decoupled_mode", False
+        )
+        if decoupled:
+            # The decoupled consumer runs until cancelled. End validation at
+            # the env boundary before resuming weight updates and training.
+            self.rollout.ensure_evaluate_service(
+                input_channel=self.rollout_channel, output_channel=self.env_channel
+            ).wait()
         if self._session_rollout_offload:
             self.rollout.reload_model().wait()
         try:
@@ -304,7 +313,9 @@ class EmbodiedRunner:
                 input_channel=self.env_channel,
                 rollout_channel=self.rollout_channel,
             )
-            if self.session_server is None:
+            if decoupled:
+                env_results = env_handle.wait()
+            elif self.session_server is None:
                 rollout_handle: Handle = self.rollout.evaluate(
                     input_channel=self.rollout_channel,
                     output_channel=self.env_channel,
@@ -314,6 +325,8 @@ class EmbodiedRunner:
             else:
                 env_results = self._wait_with_session_server(env_handle)
         finally:
+            if decoupled:
+                self.rollout.stop_evaluate_service().wait()
             if self._session_rollout_offload and not self.cfg.runner.get(
                 "only_eval", False
             ):

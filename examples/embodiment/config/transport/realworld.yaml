@@ -1,0 +1,15 @@
+# @package _global_
+# Append +transport=realworld to a synchronous or asynchronous HF training run.
+runner:
+  enable_decoupled_mode: true
+
+env:
+  obs_compression:
+    enable: true
+    codec: zstd_delta
+    level: 1
+    xor_delta: false
+
+rollout:
+  batch_window_ms: 3
+  batch_eval_requests: true

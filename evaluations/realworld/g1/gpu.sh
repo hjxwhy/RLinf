@@ -54,9 +54,7 @@ export TOKENIZERS_PARALLELISM=false TORCH_HOME="$G1_RUNTIME_DIR/torch"
 export TRITON_CACHE_DIR="$G1_RUNTIME_DIR/triton" CUDA_CACHE_PATH="$G1_RUNTIME_DIR/cuda"
 
 if "$head_only"; then
-    # Keep a three-camera observation in one Ray RPC, even without compression.
-    exec python -m ray.scripts.scripts start --head --block \
-        --system-config='{"max_direct_call_object_size":1572864,"task_rpc_inlined_bytes_limit":2097152}' \
+    exec bash ray_utils/realworld/start_head.sh --block \
         --node-ip-address="$G1_HEAD_IP" --port="$G1_HEAD_PORT" \
         --include-dashboard=false --dashboard-host=127.0.0.1 \
         --num-cpus=6 --num-gpus=1 --object-store-memory=1073741824 \
@@ -92,13 +90,12 @@ exec bash "$here/../start_rollout_server.sh" \
     --checkpoint "$checkpoint" --base-vlm "$vlm" \
     --unnorm-key "${G1_UNNORM_KEY:-410_g1_without_ir_rec}" --robots "$robots" "${flags[@]}" -- \
     env.eval.data_collection.enabled=false \
-    "++env.obs_compression={enable:true,codec:zstd_delta,level:1,xor_delta:false}" \
+    +transport=realworld \
     env.eval.max_steps_per_rollout_epoch=108000 env.eval.max_episode_steps=null \
     "rollout.model.backbone_backend=$backbone" \
     "rollout.model.vllm_python=$venv/bin/python" \
     "rollout.model.action_head_graph=$action_head_graph" \
     "${hardware[@]}" \
     "++runner.collect_robot_episodes=$collect" \
-    ++rollout.batch_eval_requests=true \
     "env.eval.override_cfg.dashboard_port=$G1_DASHBOARD_PORT" \
     'env.eval.override_cfg.task_description=Observe the scene.'

@@ -204,6 +204,8 @@ jobs:
               - 'evaluations/run_eval.sh'
               - '.github/workflows/embodied-e2e-tests.yml'
             embodied_realworld: &embodied_realworld
+              - 'examples/embodiment/config/transport/realworld.yaml'
+              - 'ray_utils/realworld/start_head.sh'
               - 'rlinf/robotics/**'
               - 'rlinf/envs/real/**'
               - 'rlinf/envs/visualization/**'

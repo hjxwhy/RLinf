@@ -10322,29 +10322,6 @@ def test_g1_rtc_stops_before_repeating_mobile_base_velocity(
         assert len(g1_bench.inputs) == len(expected)
 
 
-def test_g1_session_batching_skips_stale_requests_and_idle_peers():
-    import asyncio
-
-    from rlinf.workers.rollout.hf.eval_session import EvalSession, collect_session_batch
-    from rlinf.workers.rollout.session_server.proxy import EmbodiedInferRequest
-
-    async def check():
-        sessions = {0: EvalSession("A"), 1: EvalSession("B")}
-        ready = asyncio.Queue()
-        a = EmbodiedInferRequest(req_id="1", mode="eval", caller_rank=0, resp_key="A")
-        b = EmbodiedInferRequest(req_id="2", mode="eval", caller_rank=1, resp_key="B")
-        ready.put_nowait(b)
-        assert await collect_session_batch(a, sessions, ready.get_nowait) == [a, b]
-        assert await collect_session_batch(b, sessions, ready.get_nowait) == [b]
-        ready.put_nowait(b)
-        sessions[1] = EvalSession("new")
-        assert await collect_session_batch(a, sessions, ready.get_nowait) == [a]
-        asyncio.get_running_loop().call_soon(sessions.pop, 0)
-        assert await collect_session_batch(a, sessions, ready.get_nowait) == []
-
-    asyncio.run(check())
-
-
 @pytest.mark.parametrize("compressed", [False, True])
 def test_g1_eval_session_rejoin_isolates_rtc_history(compressed):
     import asyncio

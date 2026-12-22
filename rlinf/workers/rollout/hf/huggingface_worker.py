@@ -59,7 +59,7 @@ from rlinf.scheduler import (
 from rlinf.utils.obs_compression import decompress_obs, infer_obs_batch_size
 from rlinf.utils.pinned_offload import pinned_offload_context
 from rlinf.utils.placement import HybridComponentPlacement
-from rlinf.workers.rollout.hf.eval_session import EvalSession, collect_session_batch
+from rlinf.workers.rollout.hf.eval_session import EvalSession
 from rlinf.workers.rollout.session_server.proxy import (
     EmbodiedInferRequest,
     EmbodiedInferResponse,
@@ -85,6 +85,7 @@ class MultiStepRolloutWorker(Worker):
         self.should_stop = False
         self._evaluate_task = None
         self._eval_sessions: dict[int, EvalSession] = {}
+        self.decoupled_inflight_get_tasks: dict[Any, asyncio.Task] = {}
 
         self.only_eval = cfg.runner.get("only_eval", False)
         self.algorithm_cfg = cfg.get("algorithm", {})
@@ -359,10 +360,7 @@ class MultiStepRolloutWorker(Worker):
         later observation, while the env workers that produced the first one stay
         blocked until its actions are sent.
         """
-        inflight = getattr(self, "decoupled_inflight_get_tasks", None)
-        if inflight is None:
-            inflight = {}
-            self.decoupled_inflight_get_tasks = inflight
+        inflight = self.decoupled_inflight_get_tasks
         task = inflight.get(key)
         if task is None:
             work = channel.get(key=key, async_op=True)
@@ -370,10 +368,7 @@ class MultiStepRolloutWorker(Worker):
             inflight[key] = task
 
         try:
-            if timeout is None:
-                done, _ = await asyncio.wait({task})
-            else:
-                done, _ = await asyncio.wait({task}, timeout=timeout)
+            done, _ = await asyncio.wait({task}, timeout=timeout)
         except asyncio.CancelledError:
             if inflight.get(key) is task:
                 inflight.pop(key, None)
@@ -384,6 +379,22 @@ class MultiStepRolloutWorker(Worker):
             return None
         inflight.pop(key, None)
         return task.result()
+
+    async def _fill_batch(
+        self, channel: Channel, key: Any, first: Any, limit: int, window_s: float
+    ) -> list[Any]:
+        """Return as soon as the batch fills or the first item's deadline expires."""
+        items = [first]
+        deadline = time.monotonic() + window_s
+        while len(items) < limit:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            item = await self._take_decoupled_shard(channel, key, remaining)
+            if item is None:
+                break
+            items.append(item)
+        return items
 
     async def recv_from_and_record_batch_routes_with_timeout(
         self,
@@ -456,53 +467,26 @@ class MultiStepRolloutWorker(Worker):
             recv_queue_size=recv_queue_size,
         )
 
-        def _finalize(received_items: list[Any]):
-            if not received_items:
-                assert False, "received_items is empty"
-
-            # get the tag from the received_items
-            _, _, _, tag = split_channel_message(received_items[0]["batch_index"])
-
-            assert tag in self.batch_router, (
-                f"{tag=} need to be already in the batch_router"
-            )
-            # Save the batch_index to the batch_router.
-            list_received_items = []
-            for item in received_items:
-                batch_index = item["batch_index"]
-                received_item = item["batch"]
-                list_received_items.append(received_item)
-                # Save the batch_index to the batch_router.
-                self.batch_router[tag].append(batch_index)
-            received_items = list_received_items
-            split_sizes = [
-                get_batch_size(item, infer_batch_size_fn) for item in received_items
-            ]
-
-            if merge_fn is not None:
-                return merge_fn(received_items), split_sizes
-            if len(received_items) == 1:
-                return received_items[0]
-            return merge_batches(received_items), split_sizes
-
-        key = plan.entries[0].key
-        max_item_num = len(plan.entries)
+        limit = len(plan.entries)
         if max_items is not None:
-            max_item_num = min(max_item_num, max_items)
-        received_items: list[Any] = []
-        deadline: float | None = None
-        while len(received_items) < max_item_num:
-            if deadline is not None and time.monotonic() >= deadline:
-                break
-            wait = None if deadline is None else deadline - time.monotonic()
-            item = await self._take_decoupled_shard(channel, key, wait)
-            if item is None:
-                break
-            received_items.append(item)
-            if deadline is None:
-                deadline = time.monotonic() + timeout_time
+            limit = min(limit, max_items)
+        if limit < 1:
+            raise ValueError(f"Expected at least one receive slot, got {limit}")
+        key = plan.entries[0].key
+        first = await self._take_decoupled_shard(channel, key, None)
+        items = await self._fill_batch(channel, key, first, limit, timeout_time)
 
-        return _finalize(received_items)
+        # Record routes in receive order so each reply goes back to its sender.
+        _, _, _, batch_tag = split_channel_message(first["batch_index"])
+        assert batch_tag in self.batch_router, f"Unknown batch route tag {batch_tag!r}"
+        self.batch_router[batch_tag].extend(item["batch_index"] for item in items)
+        shards = [item["batch"] for item in items]
+        split_sizes = [get_batch_size(shard, infer_batch_size_fn) for shard in shards]
+        if merge_fn is not None:
+            return merge_fn(shards), split_sizes
+        if len(shards) == 1:
+            return shards[0]
+        return merge_batches(shards), split_sizes
 
     def send_to_recorded_batch_routes(
         self,
@@ -909,7 +893,7 @@ class MultiStepRolloutWorker(Worker):
             batch_size=self.train_batch_size,
             merge_fn=self._decompress_policy_inputs,
             infer_batch_size_fn=self._infer_policy_input_batch_size,
-            timeout_time=0.02,
+            timeout_time=self.cfg.rollout.get("batch_window_ms", 20) / 1000,
             recv_queue_size=self.rollout_queue_size,
             max_items=max_items,
         )
@@ -1680,6 +1664,12 @@ class MultiStepRolloutWorker(Worker):
         if session is not None and session.key == key:
             del self._eval_sessions[rank]
 
+    def _session_for(self, request: EmbodiedInferRequest) -> EvalSession | None:
+        session = self._eval_sessions.get(request.caller_rank)
+        if session is None or session.key != request.resp_key:
+            return None
+        return session
+
     def _predict_eval_request(
         self, request: EmbodiedInferRequest, session: EvalSession
     ) -> EmbodiedInferResponse:
@@ -1737,6 +1727,7 @@ class MultiStepRolloutWorker(Worker):
         batch_requests = self.cfg.rollout.get(
             "batch_eval_requests", False
         ) and not self.cfg.runner.get("rtc", {}).get("enabled", False)
+        window_s = self.cfg.rollout.get("batch_window_ms", 3) / 1000
         warmup = (
             batch_requests
             and self.cfg.env.eval.get("warmup_policy", False)
@@ -1746,9 +1737,9 @@ class MultiStepRolloutWorker(Worker):
             self.reload_model()
         try:
             while True:
-                request = await requests.get(key=self._rank, async_op=True).async_wait()
-                session = self._eval_sessions.get(request.caller_rank)
-                if session is None or session.key != request.resp_key:
+                request = await self._take_decoupled_shard(requests, self._rank, None)
+                session = self._session_for(request)
+                if session is None:
                     continue
                 if batch_requests:
                     # The first request is synthetic when warmup_policy is enabled.
@@ -1764,11 +1755,15 @@ class MultiStepRolloutWorker(Worker):
                             self.log_warning(f"Robot batch warmup failed: {exc!r}")
                         warmup = False
 
-                    batch = await collect_session_batch(
+                    batch = await self._fill_batch(
+                        requests,
+                        self._rank,
                         request,
-                        self._eval_sessions,
-                        lambda: requests.get_nowait(key=self._rank),
+                        len(self._eval_sessions),
+                        window_s,
                     )
+                    # Any rank may have reconnected while we waited for a peer.
+                    batch = [req for req in batch if self._session_for(req) is not None]
                     if not batch:
                         continue
                     responses = self._predict_session_batch(batch)
@@ -1800,6 +1795,10 @@ class MultiStepRolloutWorker(Worker):
                     )
                 await replies.put(response, key=session.key, async_op=True).async_wait()
         finally:
+            pending = self.decoupled_inflight_get_tasks.pop(self._rank, None)
+            if pending is not None:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
             self._eval_sessions.clear()
             if self.enable_offload:
                 self.offload_model()
@@ -1893,7 +1892,7 @@ class MultiStepRolloutWorker(Worker):
                         batch_size=self.eval_batch_size,
                         merge_fn=list,
                         infer_batch_size_fn=self._infer_env_batch_size,
-                        timeout_time=0.02,
+                        timeout_time=self.cfg.rollout.get("batch_window_ms", 20) / 1000,
                         recv_queue_size=self.rollout_queue_size,
                     )
                     shards = [decompress_obs(shard) for shard in shards]

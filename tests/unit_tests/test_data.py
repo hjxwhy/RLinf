@@ -4255,6 +4255,99 @@ def test_policy_input_compression_preserves_attached_env_parts(monkeypatch):
     )
 
 
+@pytest.mark.parametrize(
+    "config,env_cls,rollout_cls",
+    [
+        ("realworld_dummy_franka_sac_cnn", EnvWorker, MultiStepRolloutWorker),
+        (
+            "realworld_peginsertion_rlpd_cnn_async",
+            AsyncEnvWorker,
+            AsyncMultiStepRolloutWorker,
+        ),
+        (
+            "realworld_peginsertion_async_ppo_cnn",
+            AsyncEnvWorker,
+            AsyncMultiStepRolloutWorker,
+        ),
+    ],
+)
+def test_realworld_training_transport(config, env_cls, rollout_cls, monkeypatch):
+    """Batched, compressed robot requests preserve training data and reply routes."""
+    from pathlib import Path
+
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.models.embodiment.mlp_policy.mlp_policy import MLPPolicy
+
+    pytest.importorskip("zstandard")
+    examples = Path(__file__).resolve().parents[2] / "examples/embodiment"
+    monkeypatch.setenv("EMBODIED_PATH", str(examples))
+    with initialize_config_dir(version_base=None, config_dir=str(examples / "config")):
+        cfg = compose(config_name=config, overrides=["+transport=realworld"])
+    assert cfg.runner.enable_decoupled_mode
+    assert cfg.rollout.batch_window_ms == 3
+    assert cfg.env.obs_compression.codec == "zstd_delta"
+
+    env = object.__new__(env_cls)
+    env.obs_compression_cfg = cfg.env.obs_compression
+    records = []
+    for rank in (1, 0):
+        source = TrajectorySource(TrajectoryKey(7, 0, rank, 0, 0), 1)
+        request = PolicyInput(
+            obs={
+                "main_images": torch.full((1, 32, 32, 3), rank, dtype=torch.uint8),
+                "states": torch.full((1, 4), float(rank)),
+            },
+            sources=[source],
+            env_parts=[None],
+        )
+        (shard,) = env._split_and_compress_policy_input(request, [1])
+        assert is_compressed_image(shard.obs["main_images"])
+        records.append({"batch_index": f"{rank}_0_train_policy", "batch": shard})
+
+    rollout = object.__new__(rollout_cls)
+    rollout._accelerator_type = AcceleratorType.NO_ACCEL
+    rollout._timer_metrics = {}
+    rollout.cfg = cfg
+    rollout._worker_address = SimpleNamespace(root_group_name=cfg.rollout.group_name)
+    rollout.batch_router = {"policy": [item["batch_index"] for item in records]}
+    rollout.env_decoupled_mode = True
+    rollout.train_layout = EnvLayout(
+        OmegaConf.create({"env_type": "real", "total_num_envs": 2}), 2, "env.train"
+    )
+    rollout.collect_transitions = rollout.collect_prev_infos = True
+    rollout.batch_bootstrap_inference = False
+    rollout.enable_prefix = rollout.enable_rlt = rollout.enable_dagger = False
+    rollout.prefix_runtime = rollout.rlt_feature_model = rollout.expert_model = None
+    rollout.version = 7
+    rollout.model_cfg = OmegaConf.create({"model_type": "mlp_policy"})
+    rollout.algorithm_cfg = {}
+    rollout._train_sampling_params = {}
+    rollout.hf_model = MLPPolicy(4, 2, 1, add_value_head=True, add_q_head=False)
+    replies, actor = Mock(), Mock()
+    requests = rollout._decompress_policy_inputs([item["batch"] for item in records])
+    rollout._serve_policy_inputs(requests, replies, actor, 0, split_sizes=[1, 1])
+    part = actor.put.call_args.args[0]
+    assert part.obs["main_images"][:, 0, 0, 0].tolist() == [1, 0]
+    assert [src.key.env_rank for src in part.sources] == [1, 0]
+    assert (part.output.versions == 7).all()
+    assert len(replies.put.call_args_list) == 2
+    for i, call in enumerate(replies.put.call_args_list):
+        item = call.kwargs["item"]
+        assert item["batch_index"] == records[i]["batch_index"]
+        reply = item["batch"]
+        assert isinstance(reply, torch.Tensor)
+        torch.testing.assert_close(
+            reply.flatten(), part.output.forward_inputs["action"][i]
+        )
+    predictions = rollout.hf_model.default_forward(part.output.forward_inputs)
+    torch.testing.assert_close(
+        predictions["logprobs"].flatten(), part.output.prev_logprobs.flatten()
+    )
+    (-predictions["logprobs"].mean()).backward()
+    assert torch.isfinite(rollout.hf_model.actor_mean.weight.grad).all()
+
+
 def test_sync_and_async_workers_share_the_part_channel_contract():
     """Only Rollout publishes parts; Env communicates exclusively with Rollout."""
     assert "actor_channel" not in inspect.signature(EnvWorker.interact).parameters
@@ -4341,7 +4434,10 @@ def test_multistep_rollout_decoupled_eval_service_stops_and_cancels_inflight_get
         worker._world_size = 2
         worker._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
         worker._worker_manager = None
-        worker.cfg = SimpleNamespace(env=SimpleNamespace(group_name="EnvGroup"))
+        worker.decoupled_inflight_get_tasks = {}
+        worker.cfg = SimpleNamespace(
+            rollout={}, env=SimpleNamespace(group_name="EnvGroup")
+        )
         worker.env_decoupled_mode = True
         worker.enable_offload = True
         worker.prefix_runtime = None
@@ -4379,11 +4475,16 @@ def test_multistep_rollout_decoupled_eval_service_stops_and_cancels_inflight_get
         asyncio.run(run())
 
 
-def test_embodied_eval_runner_stops_decoupled_evaluation_service():
+@pytest.mark.parametrize("training", [False, True])
+def test_embodied_eval_runner_stops_decoupled_evaluation_service(training):
     from rlinf.runners.embodied_eval_runner import EmbodiedEvalRunner
 
     def _make_runner(env_error: Exception | None = None):
-        runner = object.__new__(EmbodiedEvalRunner)
+        from rlinf.runners.embodied_runner import EmbodiedRunner
+
+        runner = object.__new__(EmbodiedRunner if training else EmbodiedEvalRunner)
+        runner._session_rollout_offload = False
+        runner.global_step = 7
         runner.cfg = OmegaConf.create({"runner": {"enable_decoupled_mode": True}})
         runner.session_server = None
         runner.env_channel = Mock()
@@ -4409,7 +4510,7 @@ def test_embodied_eval_runner_stops_decoupled_evaluation_service():
 
     runner = _make_runner()
     with patch(
-        "rlinf.runners.embodied_eval_runner.compute_evaluate_metrics",
+        f"{type(runner).__module__}.compute_evaluate_metrics",
         return_value={"success_once": 1.0},
     ):
         metrics = runner.evaluate()
@@ -4477,10 +4578,13 @@ def test_decoupled_step_caps_receive_so_odd_shares_never_overshoot(monkeypatch):
     rollout.prefix_runtime = None
     rollout.rlt_feature_model = None
     rollout.enable_rlt = False
-    rollout.cfg = SimpleNamespace(env=SimpleNamespace(group_name="EnvGroup"))
+    rollout.cfg = SimpleNamespace(
+        rollout={}, env=SimpleNamespace(group_name="EnvGroup")
+    )
     rollout._world_size = 3
     rollout._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
     rollout._worker_manager = None
+    rollout.decoupled_inflight_get_tasks = {}
     rollout.batch_router = {"policy": []}
     rollout.train_batch_size = 32
     rollout.rollout_queue_size = 2
@@ -4618,11 +4722,14 @@ def test_decoupled_two_rollout_ranks_isolate_steps_and_deliver_finals(monkeypatc
 
     def _make_worker(rank: int, quota: int):
         worker = object.__new__(AsyncMultiStepRolloutWorker)
-        worker.cfg = SimpleNamespace(env=SimpleNamespace(group_name="EnvGroup"))
+        worker.cfg = SimpleNamespace(
+            rollout={}, env=SimpleNamespace(group_name="EnvGroup")
+        )
         worker._rank = rank
         worker._world_size = 2
         worker._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
         worker._worker_manager = None
+        worker.decoupled_inflight_get_tasks = {}
         worker.batch_router = {"policy": []}
         worker.train_batch_size = 2
         worker.rollout_queue_size = 1
@@ -4738,11 +4845,14 @@ def test_decoupled_nonzero_resume_syncs_step_through_async_runners(monkeypatch):
     rollout.prefix_runtime = None
     rollout.rlt_feature_model = None
     rollout.enable_rlt = False
-    rollout.cfg = SimpleNamespace(env=SimpleNamespace(group_name="EnvGroup"))
+    rollout.cfg = SimpleNamespace(
+        rollout={}, env=SimpleNamespace(group_name="EnvGroup")
+    )
     rollout.hf_model = SimpleNamespace()
     rollout._world_size = 1
     rollout._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
     rollout._worker_manager = None
+    rollout.decoupled_inflight_get_tasks = {}
     rollout.batch_router = {"policy": []}
     rollout.train_batch_size = 1
     rollout.rollout_queue_size = 1
@@ -4806,13 +4916,22 @@ def test_dagger_beta_depends_on_each_requests_own_epoch():
     assert rollout._dagger_beta_for_source(slow_e0) == pytest.approx(0.5 * 0.8**1)
 
 
-def test_decoupled_policy_route_round_trip():
-    rollout = object.__new__(MultiStepRolloutWorker)
+@pytest.mark.parametrize(
+    "worker_cls", [MultiStepRolloutWorker, AsyncMultiStepRolloutWorker]
+)
+@pytest.mark.parametrize(
+    "options,timeout",
+    [({}, 0.02), ({"batch_window_ms": 3}, 0.003), ({"batch_window_ms": 0}, 0.0)],
+)
+def test_decoupled_policy_route_round_trip(worker_cls, options, timeout):
+    rollout = object.__new__(worker_cls)
     rollout.prefix_runtime = None
     rollout.rlt_feature_model = None
     rollout.enable_rlt = False
     rollout.env_decoupled_mode = True
-    rollout.cfg = SimpleNamespace(env=SimpleNamespace(group_name="EnvGroup"))
+    rollout.cfg = SimpleNamespace(
+        rollout=options, env=SimpleNamespace(group_name="EnvGroup")
+    )
     rollout.train_batch_size = 32
     rollout.rollout_queue_size = 0
     rollout.batch_router = {"policy": ["stale"]}
@@ -4837,7 +4956,7 @@ def test_decoupled_policy_route_round_trip():
         batch_size=32,
         merge_fn=rollout._decompress_policy_inputs,
         infer_batch_size_fn=rollout._infer_policy_input_batch_size,
-        timeout_time=0.02,
+        timeout_time=timeout,
         recv_queue_size=0,
         max_items=None,
     )
@@ -4893,6 +5012,7 @@ def test_decoupled_gather_returns_a_partial_batch_at_the_deadline():
     rollout._world_size = 2
     rollout._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
     rollout._worker_manager = None
+    rollout.decoupled_inflight_get_tasks = {}
     channel = _PartialGatherChannel()
 
     async def _gather():
@@ -5648,7 +5768,7 @@ def _eval_rollout(decoupled: bool) -> MultiStepRolloutWorker:
     rollout.prefix_runtime = None
     rollout.rlt_feature_model = None
     rollout.enable_rlt = False
-    rollout.cfg = SimpleNamespace(env=SimpleNamespace(group_name="env"))
+    rollout.cfg = SimpleNamespace(rollout={}, env=SimpleNamespace(group_name="env"))
     rollout.eval_batch_size = 3
     rollout.rollout_queue_size = 0
     return rollout

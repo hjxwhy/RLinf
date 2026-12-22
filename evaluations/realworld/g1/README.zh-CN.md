@@ -43,7 +43,9 @@ Qwen 主干网络默认使用 `G1_GPU_VENV` 指定的虚拟环境中的 vLLM。�
 bash evaluations/realworld/g1/gpu.sh --robots 2 --rtc --observe-only
 ```
 
-不启用 `--rtc` 时，如果两个会话都已建立，rollout 会等待 3 毫秒，将这段时间内收到的请求合成一批推理。采集时也采用这一方式。启用 RTC 后，两个请求分别推理。所有模式都对相机图像做无损压缩。每台机器人的日志都记录往返、排队和推理耗时。同步模式还会分别记录主干网络和动作头耗时。估算的传输耗时包含序列化和回包处理时间。
+启用 `--rtc` 或只有一个会话时，服务器收到请求就立即推理。双机同步评测或采集时，服务器收到第一个请求后最多等 3 毫秒。第二个请求一到，就合批推理。
+
+评测和采集时，每台机器人都会对相机图像做无损压缩，并记录往返、排队和推理耗时。同步模式还会分别记录主干网络和动作头耗时。估算的传输耗时包含序列化和回包处理时间。
 
 GPU 端按节点编号分配 DDS 网卡。robot-1 使用 `G1_DDS_INTERFACE`，robot-2 使用 `G1_ROBOT_2_DDS_INTERFACE`（默认 `enx9c69d38a75a7`）。两台机器通过各自的有线网络访问同一地址 `192.168.123.164:5555` 的本地相机。省略 `--robots` 时仅使用 robot-1。
 
@@ -71,6 +73,16 @@ bash evaluations/realworld/g1/gpu.sh --robots 2 --collect
 - “初始化姿态”会移动双臂并张开夹爪。确认“开启真机下发”或“允许模型接管”后，模型才会控制机器人。
 - “停止下发并回位”会让双臂回位并保持，夹爪张开，预测继续。“停止推理并回位”还会停止预测。两个按钮都会触发运动。即使两台机器人都停止推理，worker 也会继续运行，模型仍在显存中。
 - “退出客户端”结束当前机器人的会话。最后一个会话退出后，本次评测或采集随之结束。只要 Ray 节点仍在线，下一次从第 3 步开始。
+
+## 配置强化学习训练的数据传输
+
+训练 Hugging Face 策略时，在原有的[同步训练](../../../examples/embodiment/run_realworld.sh)或[异步训练](../../../examples/embodiment/run_realworld_async.sh)命令末尾加上 `+transport=realworld`。G1 的 Qwen MMDiT 策略仅支持推理。
+
+在推理服务器和机器人上安装 `zstandard`。流水线设为一个阶段，环境 worker 数应大于或等于 rollout worker 数。
+
+新建集群时，用 `bash ray_utils/realworld/start_head.sh` 替换 `ray start --head`，保留原有 Ray 参数，即可提高单次 RPC 能直接携带的数据量。头节点启动后，修改[传输配置](../../../examples/embodiment/config/transport/realworld.yaml)无法调整这一上限。
+
+收到第一个请求后，rollout 最多再等 3 毫秒，将兼容的请求合成一批。设置 `rollout.batch_window_ms=0` 可逐个处理请求。每个训练步都要收齐所有环境 worker 的数据，训练期间请保持所有 worker 在线。
 
 ## 更换机器或运行环境
 

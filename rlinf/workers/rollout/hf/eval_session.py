@@ -65,34 +65,6 @@ class EvalSession:
     chunk_id: int | None = None
 
 
-async def collect_session_batch(
-    first: EmbodiedInferRequest,
-    sessions: dict[int, EvalSession],
-    get_ready: Callable[[], EmbodiedInferRequest],
-) -> list[EmbodiedInferRequest]:
-    """Collect one outstanding request per robot in arrival order.
-
-    Allow for arrival skew only when a peer is online. Recheck the first
-    incarnation after yielding because a reconnect can reuse its rank.
-    """
-    if len(sessions) > 1:
-        await asyncio.sleep(0.003)
-    session = sessions.get(first.caller_rank)
-    if session is None or session.key != first.resp_key:
-        return []
-
-    batch = [first]
-    for _ in range(len(sessions) - 1):
-        try:
-            peer = get_ready()
-        except asyncio.QueueEmpty:
-            break
-        active = sessions.get(peer.caller_rank)
-        if active is not None and peer.resp_key == active.key:
-            batch.append(peer)
-    return batch
-
-
 @dataclass
 class EvalWork:
     """A session RPC polled from the environment control thread."""

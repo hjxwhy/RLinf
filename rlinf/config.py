@@ -2027,6 +2027,11 @@ def use_eval_sessions(cfg: DictConfig) -> bool:
 
 
 def validate_embodied_cfg(cfg):
+    window = cfg.rollout.get("batch_window_ms", 20)
+    if type(window) not in (int, float) or not math.isfinite(window) or window < 0:
+        raise ValueError(
+            f"Expected a finite nonnegative rollout.batch_window_ms, got {window!r}."
+        )
     with open_dict(cfg.rollout):
         cfg.rollout.rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
     if cfg.rollout.rollout_backend == "sglang":

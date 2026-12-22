@@ -43,7 +43,9 @@ Once both robots join, run the following command in terminal B. Both robots shar
 bash evaluations/realworld/g1/gpu.sh --robots 2 --rtc --observe-only
 ```
 
-Without `--rtc`, rollout uses a 3 ms batching window when both sessions are open. This also applies to collection. RTC processes requests individually. All modes use lossless compression for camera images. Each robot logs round-trip, queue and inference times. Synchronous runs also report backbone and action head times. The transport estimate includes serialization and reply handling.
+With `--rtc` or a single session, the server handles each request immediately. During synchronous evaluation and collection with two robots, it waits up to 3 ms after the first request and runs both together as soon as the second arrives.
+
+During evaluation and collection, each robot sends losslessly compressed camera images and logs round-trip, queue and inference times. Synchronous runs also report backbone and action head times. The transport estimate includes serialization and reply handling.
 
 The GPU launcher assigns DDS interfaces by rank. It uses `G1_DDS_INTERFACE` for robot-1 and `G1_ROBOT_2_DDS_INTERFACE` (default `enx9c69d38a75a7`) for robot-2. Each PC reaches its own camera at `192.168.123.164:5555` over a separate wired network. Omitting `--robots` selects robot-1 alone.
 
@@ -71,6 +73,16 @@ Open the [dashboard](http://127.0.0.1:8765) on each robot PC once the evaluation
 - **初始化姿态** moves both arms and opens the grippers. Model control requires confirmation through **开启真机下发** or **允许模型接管**.
 - **停止下发并回位** returns the arms to the initial pose, holds them there and opens both grippers while predictions continue. **停止推理并回位** also stops predictions. Both actions move the robot. Even when both robots stop inference, the workers stay ready and the model stays loaded.
 - **退出客户端** ends the current robot's session. The last exit ends the run, including collection. If all Ray nodes are still online, repeat step 3 to start another run.
+
+## Configure transport for RL training
+
+To train a Hugging Face policy, append `+transport=realworld` to your [synchronous](../../../examples/embodiment/run_realworld.sh) or [asynchronous](../../../examples/embodiment/run_realworld_async.sh) training command. The G1 Qwen MMDiT policy supports inference only.
+
+Install `zstandard` on the rollout and robot machines. Use one pipeline stage and at least as many environment workers as rollout workers.
+
+For a new cluster, use `bash ray_utils/realworld/start_head.sh` in place of `ray start --head` with your usual Ray arguments to raise the inline RPC limits. The [transport profile](../../../examples/embodiment/config/transport/realworld.yaml) cannot change these limits on a running head.
+
+Training groups compatible requests for up to 3 ms after the first arrives. Set `rollout.batch_window_ms=0` to serve each immediately. Keep all workers connected. Each training step requires data from every environment worker.
 
 ## Use another machine or environment
 
