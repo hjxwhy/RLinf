@@ -58,6 +58,8 @@ if TYPE_CHECKING:
 
 
 class EmbodiedRunner:
+    supports_elastic_env = False
+
     def __init__(
         self,
         cfg: DictConfig,
@@ -77,6 +79,11 @@ class EmbodiedRunner:
         session_router=None,
     ):
         self.cfg = cfg
+        if (
+            cfg.runner.get("enable_elastic_env", False)
+            and not self.supports_elastic_env
+        ):
+            raise ValueError("runner.enable_elastic_env requires AsyncEmbodiedRunner.")
         self.actor = actor
         self.rollout = rollout
         self.session_server = session_server
@@ -214,7 +221,12 @@ class EmbodiedRunner:
                 if self.session_server is not None
                 else None
             )
-            env_handle = self.env.init_worker()
+            # Elastic ranks initialize independently inside their replayable interact call.
+            env_handle = (
+                None
+                if self.cfg.runner.get("enable_elastic_env", False)
+                else self.env.init_worker()
+            )
 
             if self.reward is not None:
                 self.reward.init_worker().wait()
@@ -244,7 +256,7 @@ class EmbodiedRunner:
                     serve_handles_out=self._session_serve_handles,
                     on_env_proxy_bound=_mark_env_proxy_bound,
                 )
-            else:
+            elif env_handle is not None:
                 env_handle.wait()
             self.actor.init_worker().wait()
 

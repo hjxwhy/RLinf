@@ -17,6 +17,7 @@ from typing import Optional
 
 from omegaconf.omegaconf import DictConfig
 
+from rlinf.data.schema.embodied_types import EndOfStream, EnvProducer, PolicyInput
 from rlinf.scheduler import Channel, ComponentPlacement, Worker
 from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 
@@ -45,7 +46,7 @@ class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker):
         input_channel: Channel,
         output_channel: Channel,
         actor_channel: Channel,
-        metric_channel: Channel,
+        metric_channel: Channel | None,
     ):
         assert self._generate_task is None, (
             "generate task is not None but generate function is called."
@@ -63,23 +64,106 @@ class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker):
         input_channel: Channel,
         output_channel: Channel,
         actor_channel: Channel,
-        metric_channel: Channel,
+        metric_channel: Channel | None,
     ):
+        elastic = self.cfg.runner.get("enable_elastic_env", False)
+        if elastic:
+            self._elastic_writes = []
+            self._producers: dict[int, EnvProducer] = {}
+            self._next_step: dict[int, int] = {}
         while True:
             if self._background_weight_sync_active:
                 await self._poll_background_weight_sync()
             await self.wait_if_stale()
 
-            await self.generate_one_step(input_channel, output_channel, actor_channel)
+            if elastic:
+                completed = await self._serve_elastic(
+                    input_channel, output_channel, actor_channel
+                )
+            else:
+                await self.generate_one_step(
+                    input_channel, output_channel, actor_channel
+                )
+                completed = self.train_trajectories_per_step
+            if completed is None:
+                return
             if self.finished_episodes is not None:
-                self.finished_episodes += self.train_trajectories_per_step
+                self.finished_episodes += completed
+            if not completed:
+                continue
             rollout_metrics = {
                 f"time/rollout/{key}": value
                 for key, value in self.pop_execution_times().items()
             }
-            metric_channel.put(
-                {"rank": self._rank, "time": rollout_metrics}, async_op=True
-            )
+            if metric_channel is not None:
+                metric_channel.put(
+                    {"rank": self._rank, "time": rollout_metrics}, async_op=True
+                )
+
+    async def _serve_elastic(
+        self, requests: Channel, replies: Channel, actor: Channel
+    ) -> int | None:
+        """Serve independent FIFO streams without waiting for a missing producer."""
+        first = await self._take_decoupled_shard(requests, self._rank, None)
+        items = await self._fill_batch(
+            requests,
+            self._rank,
+            first,
+            self.per_node_train_batch_size,
+            self.cfg.rollout.get("batch_window_ms", 3) / 1000,
+        )
+        batch: list[PolicyInput] = []
+        ranks: set[int] = set()
+        completed = 0
+
+        async def flush() -> None:
+            if batch:
+                self._serve_policy_inputs(batch, replies, actor, 0)
+                batch.clear()
+                ranks.clear()
+            for work in self._elastic_writes:
+                await work.async_wait()
+            self._elastic_writes.clear()
+
+        for item in items:
+            if isinstance(item, EndOfStream):
+                await flush()
+                return None
+            if isinstance(item, EnvProducer):
+                await flush()
+                previous = self._producers.get(item.rank)
+                if previous is not None:
+                    if item.generation <= previous.generation:
+                        continue
+                    # Retire pending gets locally. A wake-up packet could reach the new worker.
+                    await replies.remove_key(
+                        previous, async_op=True, cancel_pending_gets=True
+                    ).async_wait()
+                self._producers[item.rank] = item
+                await replies.put(
+                    self._next_step.get(item.rank, self.global_step),
+                    key=item,
+                    async_op=True,
+                ).async_wait()
+                continue
+
+            key = item.request_key
+            rank = key.env_rank
+            if self._producers.get(rank) != key.producer:
+                continue
+            # Grouping by inference mode may reorder two chunks of one producer.
+            if rank in ranks or item.is_last:
+                await flush()
+            self._next_step[rank] = key.step_id + 1
+            request = self._decompress_policy_input(item)
+            if item.is_last:
+                self._publish_final_inputs([request], [rank], actor)
+                completed += 1
+            else:
+                ranks.add(rank)
+                batch.append(request)
+        await flush()
+        return completed
 
     async def wait_if_stale(self) -> None:
         if self.staleness_threshold is None:

@@ -19,3 +19,11 @@ if [ $exit_code -ne 0 ]; then
 fi
 
 "${PYTHON_BIN}" -m pytest -v -s "${TEST_FILE}" -k "test_multi_node_dynamic_join_node_death_and_rejoin_e2e" "$@"
+exit_code=$?
+if [ $exit_code -ne 0 ]; then
+    exit $exit_code
+fi
+
+for layout in shared dedicated multi_shared multi_dedicated; do
+    "${PYTHON_BIN}" -m pytest -v -s "${TEST_FILE}::test_multi_node_elastic_interact_and_training[${layout}]" "$@" || exit $?
+done

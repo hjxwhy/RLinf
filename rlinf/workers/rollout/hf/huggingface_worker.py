@@ -34,6 +34,7 @@ from rlinf.algorithms.rlt.transition import extract_rlt_obs_from_forward_inputs
 from rlinf.config import SupportedModel
 from rlinf.data.schema.embodied_types import (
     ActionPayload,
+    EndOfStream,
     EnvPart,
     PolicyInput,
     PolicyOutput,
@@ -77,6 +78,7 @@ class MultiStepRolloutWorker(Worker):
     # Class-level defaults for unit tests built with ``object.__new__``.
     _model_env_names: frozenset[str] = frozenset()
     _evaluate_task: asyncio.Task | None = None
+    _elastic_writes: list | None = None
 
     def __init__(self, cfg: DictConfig, placement: Optional[ComponentPlacement] = None):
         Worker.__init__(self)
@@ -386,7 +388,7 @@ class MultiStepRolloutWorker(Worker):
         """Return as soon as the batch fills or the first item's deadline expires."""
         items = [first]
         deadline = time.monotonic() + window_s
-        while len(items) < limit:
+        while len(items) < limit and not isinstance(items[-1], EndOfStream):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -796,16 +798,15 @@ class MultiStepRolloutWorker(Worker):
                 dtype=torch.bool,
                 device=actions.device,
             )
+        logprobs = result["prev_logprobs"] if self.collect_prev_infos else None
         return PolicyOutput(
-            prev_logprobs=result["prev_logprobs"] if self.collect_prev_infos else None,
+            prev_logprobs=logprobs,
             prev_values=result["prev_values"] if self.collect_prev_infos else None,
             intervene_flags=intervene_flags,
             forward_inputs=result["forward_inputs"],
             trajectory_infos=result.get("trajectory_infos", {}),
-            versions=torch.full_like(
-                result["prev_logprobs"], float(self.version), dtype=torch.float32
-            )
-            if self.collect_prev_infos
+            versions=torch.full_like(logprobs, float(self.version), dtype=torch.float32)
+            if logprobs is not None
             else None,
         )
 
@@ -920,6 +921,11 @@ class MultiStepRolloutWorker(Worker):
         )
         return result
 
+    def _publish_part(self, channel: Channel, part: EnvPart | PolicyPart) -> None:
+        work = channel.put(part, async_op=True)
+        if self._elastic_writes is not None:
+            self._elastic_writes.append(work)
+
     def _publish_env_part(
         self,
         env_part: EnvPart,
@@ -957,7 +963,8 @@ class MultiStepRolloutWorker(Worker):
             if values is not None:
                 final_prev_values = values.cpu().contiguous()
         # Republish environment-owned data here to keep one Actor-channel writer.
-        actor_channel.put(
+        self._publish_part(
+            actor_channel,
             env_part.complete(
                 next_obs=(next_obs if self.collect_raw_transition_obs else None),
                 next_rlt_obs=next_rlt_obs
@@ -965,7 +972,6 @@ class MultiStepRolloutWorker(Worker):
                 else None,
                 final_prev_values=final_prev_values,
             ),
-            async_op=True,
         )
 
     def _publish_env_parts(
@@ -1341,7 +1347,20 @@ class MultiStepRolloutWorker(Worker):
                 self.batch_router["policy"] = [
                     self.batch_router["policy"][index] for index in replied
                 ]
-        if replied:
+        if replied and self._elastic_writes is not None:
+            # Each independent producer contributes exactly one row. Keep the
+            # full action payload and echo the chunk identity, even in mixed batches.
+            shards = (
+                split_batch_value(direct_actions, [1] * len(replied))
+                if single_reply_group
+                else [request_actions[i] for i in replied]
+            )
+            for index, shard in zip(replied, shards, strict=True):
+                key = requests[index].request_key
+                self._elastic_writes.append(
+                    output_channel.put((key, shard), key=key.producer, async_op=True)
+                )
+        elif replied:
             if single_reply_group:
                 self._send_actions(
                     output_channel,
@@ -1381,7 +1400,7 @@ class MultiStepRolloutWorker(Worker):
                 )
             # Publish model-owned data immediately; its environment half
             # arrives later through an EnvPart with the same key.
-            actor_channel.put(trajectory_part, async_op=True)
+            self._publish_part(actor_channel, trajectory_part)
             # Attached parts close previously executed chunks.
             self._publish_env_parts(
                 policy_input, forward_inputs, actor_channel, dict(policy_fields)

@@ -5231,6 +5231,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
     # (b) EmbodiedEvalRunner.init_workers fails in env.init_worker().wait() after serve().
     eval_events: list[str] = []
     eval_runner = EmbodiedEvalRunner.__new__(EmbodiedEvalRunner)
+    eval_runner.cfg = cfg
     eval_runner.session_req_channel = object()
     eval_runner.session_resp_channel = object()
     eval_runner._session_stopped = False

@@ -17,7 +17,7 @@ import contextlib
 import copy
 import inspect
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Iterator
 from itertools import repeat
 from typing import Any, Literal
@@ -35,6 +35,7 @@ from rlinf.data.schema.embodied_types import (
     ActionPayload,
     EnvOutput,
     EnvPart,
+    EnvProducer,
     EnvTransition,
     PolicyInput,
     TrajectoryKey,
@@ -44,6 +45,7 @@ from rlinf.envs import EnvClient, ShardConfig, SupportedEnvType, SyncEnvClient
 from rlinf.envs.action_utils import prepare_actions
 from rlinf.envs.layout import EnvAssignment, EnvLayout, resolve_env_worker_interpreter
 from rlinf.envs.policy_obs import PolicyObsSpec
+from rlinf.envs.serving.client import EnvShardMismatchError
 from rlinf.envs.utils import get_env_attr, get_rollout_info_receiver
 from rlinf.scheduler import Channel, Cluster, Worker, merge_batches
 from rlinf.utils.env_helpers import HistoryManager, SmoothInterveneController
@@ -75,6 +77,8 @@ class EnvWorker(Worker):
     ) -> str | None:
         """Start this rank in the interpreter of the simulator it hosts."""
         del args, kwargs
+        if cfg.get("runner", {}).get("enable_elastic_env", False):
+            world_size = cfg.env.train.total_num_envs
         return resolve_env_worker_interpreter(cfg, rank, world_size)
 
     # Class-level default so the observation send path is safe even when the
@@ -91,6 +95,7 @@ class EnvWorker(Worker):
     collect_final_values = True
     should_stop = False
     _session_proxy = None
+    _producer: EnvProducer | None = None
     _eval_client: EvalClient | None = None
     _root_env_clients: list[SyncEnvClient] | None = None
 
@@ -173,6 +178,12 @@ class EnvWorker(Worker):
             self.cfg.rollout.model if self.only_eval else self.cfg.actor.model
         )
         train_env_cfg = self.cfg.env.get("train", None)
+        # Elastic slots retain their original assignment across sparse rejoins.
+        self.elastic_env = bool(self.cfg.runner.get("enable_elastic_env", False))
+        self._request_writes = deque()
+        layout_size = (
+            train_env_cfg.total_num_envs if self.elastic_env else self._world_size
+        )
         eval_env_cfg = self.cfg.env.get("eval", None)
         self.enable_train = not self.only_eval and train_env_cfg is not None
         self.enable_eval = (
@@ -180,7 +191,7 @@ class EnvWorker(Worker):
         )
         # The assignment holds the env this rank runs, including its loop.
         self.train_assignment: EnvAssignment | None = (
-            EnvLayout(train_env_cfg, self._world_size, "env.train").assign(self._rank)
+            EnvLayout(train_env_cfg, layout_size, "env.train").assign(self._rank)
             if self.enable_train
             else None
         )
@@ -216,7 +227,7 @@ class EnvWorker(Worker):
                 )
             )
             self.train_num_envs_per_stage = (
-                self.cfg.env.train.total_num_envs // self._world_size // self.stage_num
+                self.cfg.env.train.total_num_envs // layout_size // self.stage_num
             )
             self.train_batch_size = self.cfg.env.train.total_num_envs // self.stage_num
         else:
@@ -283,7 +294,7 @@ class EnvWorker(Worker):
 
     def init_worker(self):
         # A late joiner cannot enter a startup barrier with robots already running.
-        if not use_eval_sessions(self.cfg):
+        if not self.elastic_env and not use_eval_sessions(self.cfg):
             self.broadcast(
                 True,
                 groups=[(self._group_name, list(range(self._world_size)))],
@@ -492,7 +503,7 @@ class EnvWorker(Worker):
                     ):
                         slot_indices = list(range(self.stage_num))
                     else:
-                        raise ValueError(
+                        raise EnvShardMismatchError(
                             f"Resident EnvServer at {endpoint!r} exposes {len(discovered_slots)} "
                             f"slot(s), but rank {assignment.rank} needs global slots "
                             f"[{base_seed_offset}, {base_seed_offset + self.stage_num})."
@@ -504,7 +515,7 @@ class EnvWorker(Worker):
                             "seed_offset" in slot_meta
                             and int(slot_meta["seed_offset"]) != expected_seed
                         ):
-                            raise ValueError(
+                            raise EnvShardMismatchError(
                                 f"Shard seed_offset mismatch on slot {global_idx} at {endpoint!r}: "
                                 f"expected {expected_seed}, got {slot_meta['seed_offset']}."
                             )
@@ -513,7 +524,7 @@ class EnvWorker(Worker):
                             and int(slot_meta["total_num_processes"])
                             != expected_total_stages
                         ):
-                            raise ValueError(
+                            raise EnvShardMismatchError(
                                 f"Shard total_num_processes mismatch on slot {global_idx} at {endpoint!r}: "
                                 f"expected {expected_total_stages}, got {slot_meta['total_num_processes']}."
                             )
@@ -578,11 +589,21 @@ class EnvWorker(Worker):
             cleanup_stack.pop_all()
         return env_list
 
+    @property
+    def _env_generation(self) -> int:
+        return self._producer.generation if self._producer is not None else 0
+
+    def _reset_train_env(self, stage_id: int):
+        env = self.env_list[stage_id]
+        if self._env_generation > 1:
+            return env.reset(wait_for_slot=True)
+        return env.reset()
+
     def _init_env(self):
         for i in range(self.stage_num):
             if self.enable_train:
                 if self.train_assignment.cfg.auto_reset:
-                    extracted_obs, _ = self.env_list[i].reset()
+                    extracted_obs, _ = self._reset_train_env(i)
                     self.last_obs_list.append(extracted_obs)
                     self.last_intervened_info_list.append((None, None))
                 if self.train_enable_offload and self.train_assignment.cfg.get(
@@ -658,6 +679,14 @@ class EnvWorker(Worker):
         if isinstance(infos_list, (list, tuple)):
             infos = infos_list[-1] if infos_list else None
         infos = infos or {}
+        if self._producer is not None and self.train_assignment.cfg.get(
+            "manual_labels", False
+        ):
+            final = infos.get("final_info", infos)
+            self.should_stop = any(
+                np.any(final.get(reason, False))
+                for reason in ("operator_truncated", "fault_truncated")
+            )
         valid_action_mask = None
         if self.enable_online_lerobot and isinstance(infos, dict):
             # The train env publishes this after auto-reset. Removing it keeps
@@ -1028,7 +1057,7 @@ class EnvWorker(Worker):
         if not self.train_assignment.cfg.auto_reset:
             for stage_id in range(self.stage_num):
                 self.env_list[stage_id].is_start = True
-                extracted_obs, infos = self.env_list[stage_id].reset()
+                extracted_obs, infos = self._reset_train_env(stage_id)
                 dones = get_zero_dones()
                 terminations = dones.clone()
                 truncations = dones.clone()
@@ -1168,6 +1197,21 @@ class EnvWorker(Worker):
             dones=env_output.dones,
         )
 
+    def _submit_request(self, channel: Channel, request: PolicyInput) -> None:
+        # During takeover the next chunk can run before its upload completes.
+        # Bound pending writes and surface transport errors in producer order.
+        while self._request_writes and self._request_writes[0].done():
+            self._request_writes.popleft().wait()
+        if len(self._request_writes) >= 8:
+            self._request_writes.popleft().wait()
+        self._request_writes.append(
+            channel.put(request, key=self._rollout_rank, async_op=True)
+        )
+
+    async def _drain_requests(self) -> None:
+        while self._request_writes:
+            await self._request_writes.popleft().async_wait()
+
     def _send_policy_input(
         self,
         rollout_channel: Channel,
@@ -1184,6 +1228,19 @@ class EnvWorker(Worker):
         supplies_actions = not policy_input.requires_inference
         if supplies_actions:
             self._supplied_actions[stage_id] = policy_input.external_actions
+        if self._producer is not None:
+            if self._reset_policy and not supplies_actions and not policy_input.is_last:
+                # Clear policy history on first inference, including auto-reset envs.
+                policy_input.dones = torch.ones_like(policy_input.dones)
+                self._reset_policy = False
+            # Keep the native compression and request_sizes contract, without
+            # redistributing a disconnected peer's rows onto this producer.
+            split = self._policy_input_split_fn or PolicyInput.split
+            (request,) = split(policy_input, [self.train_num_envs_per_stage])
+            if not supplies_actions and not policy_input.is_last:
+                self._expected_action = request.request_key
+            self._submit_request(rollout_channel, request)
+            return
         if self._session_proxy is None:
             route_key = (
                 (key.step_id if key is not None else self._trajectory_step)
@@ -1237,7 +1294,12 @@ class EnvWorker(Worker):
         """Publish one environment outcome and schedule its next model input."""
         # The policy and environment halves of a chunk share this identity.
         key = TrajectoryKey(
-            self._trajectory_step, epoch_id, self._rank, stage_id, chunk_id
+            self._trajectory_step,
+            epoch_id,
+            self._rank,
+            stage_id,
+            chunk_id,
+            self._env_generation,
         )
         source = TrajectorySource(key=key, size=self.train_num_envs_per_stage)
         is_last = chunk_id == self.n_train_chunk_steps - 1
@@ -1263,6 +1325,7 @@ class EnvWorker(Worker):
                 self._rank,
                 stage_id,
                 chunk_id + 1,
+                self._env_generation,
             )
         continue_smooth = self.smooth_intervene.on_chunk_done(
             stage_id,
@@ -1330,6 +1393,16 @@ class EnvWorker(Worker):
         """Compress observation tensors inside a policy request."""
         policy_input.obs = compress_obs(policy_input.obs, self.obs_compression_cfg)
         for env_part in policy_input.env_parts:
+            if self._producer is not None and env_part is not None:
+                data = env_part.transition.episode_data
+                if data is not None:
+                    data["initial_observation"] = compress_obs(
+                        data["initial_observation"], self.obs_compression_cfg
+                    )
+                    data["obs_list"] = [
+                        compress_obs(obs, self.obs_compression_cfg)
+                        for obs in data["obs_list"]
+                    ]
             if env_part is not None and env_part.next_obs is not None:
                 env_part.next_obs = compress_obs(
                     env_part.next_obs, self.obs_compression_cfg
@@ -1350,11 +1423,15 @@ class EnvWorker(Worker):
         env_outputs: list[EnvOutput],
         step_id: int,
         epoch_id: int,
+        *,
+        control_only: bool = False,
     ) -> None:
         for stage_id in range(self.stage_num):
             # Bootstrap starts chunk zero; no earlier transition exists yet.
-            key = TrajectoryKey(step_id, epoch_id, self._rank, stage_id, 0)
-            if self.smooth_intervene.is_active(stage_id):
+            key = TrajectoryKey(
+                step_id, epoch_id, self._rank, stage_id, 0, self._env_generation
+            )
+            if control_only or self.smooth_intervene.is_active(stage_id):
                 policy_input = self.smooth_intervene.build_external_policy_input(
                     stage_id,
                     env=self.env_list[stage_id],
@@ -1467,6 +1544,16 @@ class EnvWorker(Worker):
         )
         if supplied is not None:
             actions = supplied
+        elif self._producer is not None and mode == "train":
+            await self._drain_requests()
+            reply = await input_channel.get(
+                key=self._producer, async_op=True
+            ).async_wait()
+            if reply is None or reply[0] != self._expected_action:
+                raise RuntimeError(
+                    f"Expected action for {self._expected_action}, received a stale reply."
+                )
+            actions = reply[1]
         elif self._session_proxy is None:
             if mode == "eval":
                 tag = "eval_rollout_results"
@@ -1640,6 +1727,8 @@ class EnvWorker(Worker):
                     commits = list(self._pending_proxy_commits)
                     await asyncio.gather(*commits)
                     self._pending_proxy_commits.clear()
+                if self._producer is not None:
+                    await self._drain_requests()
                 self.store_last_obs_and_intervened_info(env_outputs)
                 self.finish_rollout()
         except BaseException:

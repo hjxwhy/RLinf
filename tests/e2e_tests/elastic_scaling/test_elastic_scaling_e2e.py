@@ -32,18 +32,23 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional
 
+import pytest
 import ray
 import torch
 
 from rlinf.scheduler import (
     Channel,
     Cluster,
+    ClusterRendezvous,
+    ErrorPolicy,
     FlexiblePlacementStrategy,
     NodePlacementStrategy,
     Worker,
+    WorkerAddress,
     WorkerGroupFuncExecutionError,
 )
 from rlinf.scheduler.trace import (
@@ -130,6 +135,8 @@ def _start_ray_node(
         gcs_port = dash_port = client_port = 0
 
     env = os.environ.copy()
+    if env.get("CUDA_VISIBLE_DEVICES") == "":
+        num_gpus = 0
     env["RLINF_NODE_RANK"] = str(node_rank)
     env.pop("RAY_ADDRESS", None)
     env.setdefault("NCCL_IB_DISABLE", "1")
@@ -154,7 +161,7 @@ def _start_ray_node(
             f"--min-worker-port={min_wport}",
             f"--max-worker-port={max_wport}",
             "--object-store-memory=268435456",
-            "--include-dashboard=true",
+            "--include-dashboard=false",
             f"--dashboard-port={dash_port}",
             f"--temp-dir={node_dir}",
             f"--num-cpus={num_cpus}",
@@ -572,6 +579,434 @@ def test_single_node_elastic_scaling_and_fault_recovery_e2e() -> None:
                 os.environ.pop(TRACE_PATH_ENV, None)
             else:
                 os.environ[TRACE_PATH_ENV] = orig_trace_path
+
+
+@pytest.mark.parametrize(
+    ("env_count", "rollout_count"),
+    [(2, 1), (2, 2), (3, 1), (3, 3)],
+    ids=["shared", "dedicated", "multi_shared", "multi_dedicated"],
+)
+def test_multi_node_elastic_interact_and_training(
+    monkeypatch, env_count, rollout_count
+) -> None:
+    """Keep training on one survivor while peers lose nodes and devices together."""
+    from unittest.mock import patch
+
+    from omegaconf import OmegaConf
+
+    from rlinf.data.schema.embodied_trajectory import (
+        select_trajectory_collector,
+        select_trajectory_dispatcher,
+    )
+    from rlinf.envs import EnvClient
+    from rlinf.envs.env import VectorEnv
+    from rlinf.envs.serving.client import EnvShardMismatchError
+    from rlinf.scheduler.hardware.accelerators.accelerator import AcceleratorUtil
+    from rlinf.utils.placement import HybridComponentPlacement
+    from rlinf.workers.env.async_env_worker import AsyncEnvWorker
+    from rlinf.workers.rollout.hf.async_huggingface_worker import (
+        AsyncMultiStepRolloutWorker,
+    )
+
+    class Device(VectorEnv):
+        num_envs = 1
+
+        def __init__(self, rank, generation):
+            self.state = torch.tensor([[rank, generation, 0]], dtype=torch.float)
+            self.failure = None
+
+        def reset(self, **kwargs):
+            return {"states": self.state.clone()}, {}
+
+        def step(self, actions):
+            if self.failure is not None:
+                raise self.failure
+            time.sleep(0.01)
+            torch.testing.assert_close(
+                torch.as_tensor(actions).reshape(1, 3), self.state
+            )
+            self.state[0, 2] += 1
+            done = torch.zeros(1, 1, dtype=torch.bool)
+            return [self.reset()[0]], torch.ones(1, 1), done, done, [{}]
+
+        def update_reset_state_ids(self):
+            pass
+
+    class Envs(AsyncEnvWorker):
+        def __init__(self, cfg):
+            super().__init__(cfg)
+            if self._rank == 1 and fail_init.exists():
+                remaining = int(fail_init.read_text()) - 1
+                if remaining:
+                    fail_init.write_text(str(remaining))
+                else:
+                    fail_init.unlink()
+                raise ConnectionError("Injected disconnect in actor constructor")
+
+        def update_state(self, world_size: int) -> None:
+            super().update_state(world_size)
+            if self._rank == 0 and world_size == env_count and fail_update.exists():
+                fail_update.unlink()
+                raise TimeoutError("Injected timeout on surviving worker")
+
+        def _submit_request(self, channel, request):
+            # Leave one pending action get on the old generation at node loss.
+            if self._rank == 1 and not request.is_last:
+                drop = Path(root) / "lose-request"
+                if drop.exists():
+                    drop.unlink()
+                    return
+            super()._submit_request(channel, request)
+
+        def _is_ready(self):
+            # Hold one replacement until its peer is training, then fail this attempt.
+            gate = Path(root) / f"fail-{self._rank}"
+            if gate.exists():
+                gate.with_suffix(".ready").write_text(str(self.generation))
+                _wait_until(lambda: not gate.exists(), 90, "release rejoin failure")
+                raise ConnectionError("Injected disconnect during rejoin")
+            return super()._is_ready()
+
+        def _setup_env_and_wrappers(self, *args, **kwargs):
+            if self._rank == 1 and invalid_config.exists():
+                raise EnvShardMismatchError("Invalid configuration for device 1")
+            if self._rank == 1 and self.generation == 1:
+                # The Ray node is up before its resident EnvServer is listening.
+                with socket.socket() as sock:
+                    sock.bind(("127.0.0.1", 0))
+                    url = f"http://127.0.0.1:{sock.getsockname()[1]}"
+                    with EnvClient(url, timeout_s=2).sync():
+                        raise AssertionError("Connected to a non-listening socket")
+            self.device_env = Device(self._rank, self.generation)
+            root = EnvClient.launch(lambda: self.device_env, num_envs=1).sync()
+            self._root_env_clients.append(root)
+            root.connect()
+            return [root.slot(0)]
+
+        def disconnect(self):
+            self.device_env.failure = (
+                ConnectionError("Injected device disconnect")
+                if rollout_count == 1
+                else TimeoutError("Injected device timeout")
+            )
+
+        def membership(self):
+            return self._rank, self._world_size
+
+        def tick(self):
+            return self.device_env.state[0, 2].item()
+
+        def invalid_call(self):
+            raise ValueError("Injected programming error")
+
+    class Rollout(AsyncMultiStepRolloutWorker):
+        def __init__(self, cfg):
+            with patch.object(
+                AcceleratorUtil, "get_torch_platform", return_value=torch.cpu
+            ):
+                super().__init__(cfg)
+
+        def _predict_rollout_actions(self, policy_input, **kwargs):
+            actions = policy_input.obs["states"].unsqueeze(1)
+            first = actions[:, 0, 2] == 0
+            assert policy_input.dones[first].all()
+            return actions, {"forward_inputs": {"action": actions.flatten(1)}}
+
+    class Learner(Worker):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(()))
+            self.optimizer = torch.optim.SGD([self.weight], lr=0.01)
+            self.steps = {}
+            self.stopping = False
+
+        async def train(self, channel):
+            while not self.stopping:
+                trajectory = await channel.get(async_op=True).async_wait()
+                rows = trajectory.actions.reshape(2, 3)
+                rank, generation, tick = map(int, rows[0])
+                assert rows[1].tolist() == [rank, generation, tick + 1]
+                assert generation >= self.steps.get(rank, (-1, -1))[0]
+                self.optimizer.zero_grad()
+                (-self.weight * trajectory.rewards.mean()).backward()
+                self.optimizer.step()
+                self.steps[rank] = (generation, tick)
+
+        def progress(self):
+            return dict(self.steps), self.weight.item()
+
+        def stop(self):
+            self.stopping = True
+
+    cfg = OmegaConf.create(
+        {
+            "cluster": {
+                "num_nodes": env_count,
+                "component_placement": {
+                    "actor": {"node_group": "node", "placement": "0"},
+                    "rollout": {
+                        "node_group": "node",
+                        "placement": "0"
+                        if rollout_count == 1
+                        else f"0:0-{rollout_count - 1}",
+                    },
+                    "env": {"node_group": "node", "placement": f"0-{env_count - 1}"},
+                },
+            },
+            "runner": {"enable_elastic_env": True},
+            "env": {
+                "train": {
+                    "env_type": "real",
+                    "total_num_envs": env_count,
+                    "rollout_epoch": 1,
+                    "max_steps_per_rollout_epoch": 2,
+                    "max_episode_steps": 2,
+                    "auto_reset": False,
+                    "ignore_terminations": False,
+                    "video_cfg": {"save_video": False},
+                }
+            },
+            "actor": {
+                "model": {"model_type": "mlp", "action_dim": 3, "num_action_chunks": 1}
+            },
+            "rollout": {
+                "pipeline_stage_num": 1,
+                "collect_prev_infos": False,
+                "collect_final_values": False,
+            },
+            "algorithm": {"loss_type": "embodied_sac"},
+            "weight_syncer": {
+                "type": "bucket",
+                "bucket": {
+                    "bucket_size": 1024,
+                    "bucket_dtype": None,
+                    "is_agent": False,
+                    "load_instant": True,
+                },
+            },
+        }
+    )
+    procs = {}
+    with tempfile.TemporaryDirectory(prefix="rei-") as root:
+        invalid_config = Path(root) / "invalid-config"
+        fail_init = Path(root) / "fail-init"
+        fail_update = Path(root) / "fail-update"
+        trace = os.path.join(root, "scheduler_trace.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace)
+        try:
+            head, address, log = _start_ray_node(root, 0, num_gpus=0, num_cpus=6)
+            procs[0] = head, log
+            host, port = address.rsplit(":", 1)
+
+            def ready():
+                assert head.poll() is None
+                with socket.socket() as sock:
+                    return sock.connect_ex((host, int(port))) == 0
+
+            _wait_until(ready, 30, "Ray head ready")
+            peers = range(1, env_count)
+
+            def start_peers(cycle=0):
+                for rank in peers:
+                    node, _, log = _start_ray_node(
+                        root,
+                        rank,
+                        address,
+                        num_gpus=0,
+                        tag=f"r{cycle}" if cycle else "",
+                        port_slot=rank + env_count * cycle,
+                    )
+                    procs[rank] = node, log
+
+            def drop_peers():
+                with ThreadPoolExecutor(max_workers=len(peers)) as pool:
+                    stopped = [
+                        pool.submit(_stop_ray_node, *procs.pop(r), hard=True)
+                        for r in peers
+                    ]
+                    for task in stopped:
+                        task.result()
+                _wait_until(lambda: cluster.num_alive_nodes == 1, 45, "node loss")
+
+            start_peers()
+            time.sleep(2)
+            monkeypatch.setenv("RAY_ADDRESS", address)
+            cluster = Cluster(num_nodes=env_count)
+            placement = HybridComponentPlacement(cfg, cluster)
+            actor = Learner.create_group().launch(
+                cluster, placement.get_strategy("actor"), name="Learner", failover=False
+            )
+            rollout = Rollout.create_group(cfg).launch(
+                cluster,
+                placement.get_strategy("rollout"),
+                name="RolloutGroup",
+                failover=False,
+            )
+            env = Envs.create_group(cfg).launch(
+                cluster,
+                placement.get_strategy("env"),
+                name="EnvGroup",
+                **Envs.recovery_options(cfg),
+            )
+            env.init_worker().wait()
+            requests, replies, metrics = (
+                Channel.create(name) for name in ("Rollout", "Env", "Metrics")
+            )
+            data = Channel.create(
+                "Actor",
+                collector=select_trajectory_collector(cfg),
+                dispatcher=select_trajectory_dispatcher(cfg),
+                cfg=cfg,
+                producers=[rollout],
+                consumers=[actor],
+            )
+            handles = [
+                env.on_error(ErrorPolicy.RECOVER_OR_PRUNE).interact(
+                    replies, requests, None, metrics
+                ),
+                rollout.generate(requests, replies, data, metrics),
+                actor.train(data),
+            ]
+
+            def progress():
+                for handle in handles:
+                    if handle.done():
+                        handle.wait()
+                        raise AssertionError("Streaming worker exited early")
+                return actor.progress().wait()[0]
+
+            def rejoined(previous):
+                steps, _ = progress()
+                return all(steps[r][0] > previous[r][0] for r in peers)
+
+            _wait_until(
+                lambda: len(progress()[0]) == env_count, 60, "all sources training"
+            )
+            assert progress()[0][1][0] > 1
+            # Both legs of requests and replies must use worker P2P connections.
+            links = {
+                event["pg_name"]
+                for event in load_scheduler_trace(trace)
+                if event["event"] == "pg_init_complete"
+            }
+            for group, count in (
+                ("EnvGroup", env_count),
+                ("RolloutGroup", rollout_count),
+            ):
+                for rank in range(count):
+                    for name in ("Rollout", "Env"):
+                        peers_on_link = [
+                            WorkerAddress(group, rank),
+                            WorkerAddress(name, 0),
+                        ]
+                        assert (
+                            ClusterRendezvous.default_name(sorted(peers_on_link))
+                            in links
+                        )
+            for cycle in peers:
+                drop = Path(root) / "lose-request"
+                drop.touch()
+                _wait_until(lambda: not drop.exists(), 10, "missing action request")
+                drop_peers()
+                before, weight = progress()
+                tick = env.execute_on(0).tick().wait()[0]
+                _wait_until(
+                    lambda: progress()[0][0][1] > tick + 4,
+                    20,
+                    "new survivor trajectories during the outage",
+                )
+                assert progress()[1] > weight
+                gate = Path(root) / f"fail-{cycle}"
+                if len(peers) > 1:
+                    gate.touch()
+                start_peers(cycle)
+                if len(peers) > 1:
+                    marker = gate.with_suffix(".ready")
+                    try:
+                        _wait_until(marker.exists, 75, "replacement awaiting readiness")
+                        _wait_until(
+                            lambda: all(
+                                progress()[0][r][0] > before[r][0]
+                                for r in peers
+                                if r != cycle
+                            ),
+                            60,
+                            "peer training while one replacement is stalled",
+                        )
+                        peer_steps, _ = progress()
+                        assert peer_steps[cycle][0] == before[cycle][0]
+                    finally:
+                        gate.unlink(missing_ok=True)
+                _wait_until(
+                    lambda: rejoined(before), 75, "all peers training after rejoin"
+                )
+                if len(peers) > 1:
+                    steps, _ = progress()
+                    assert steps[cycle][0] > int(marker.read_text())
+                    assert all(
+                        steps[r][0] == peer_steps[r][0] for r in peers if r != cycle
+                    )
+                assert env.membership().wait() == [
+                    (r, env_count) for r in range(env_count)
+                ]
+            after, _ = progress()
+            # Unlimited recovery must survive consecutive constructor failures
+            # and a transient command failure on a healthy peer.
+            fail_init.write_text("4" if len(peers) > 1 else "1")
+            fail_update.touch()
+            env.execute_on(*peers).disconnect().wait()
+            _wait_until(
+                lambda: rejoined(after), 45, "device reconnects without node loss"
+            )
+            assert progress()[0][0][0] == before[0][0]
+            assert not fail_init.exists() and not fail_update.exists()
+            assert env.membership().wait() == [(r, env_count) for r in range(env_count)]
+            # Only the deliberate non-retryable call should return its error
+            # to the test. The ongoing interact call keeps production failover.
+            env.set_failover_mode(False)
+            bad = env.execute_on(1).invalid_call()
+            _wait_until(bad.done, 5, "programming error reported without replay")
+            with pytest.raises(WorkerGroupFuncExecutionError):
+                bad.wait()
+            # One replacement has a permanent configuration error while the
+            # other peers recover. The original interaction must stay live.
+            invalid_config.touch()
+            before, _ = progress()
+            env.execute_on(*peers).disconnect().wait()
+            _wait_until(
+                lambda: (
+                    len(env.worker_info_list) == env_count - 1
+                    and not env._snapshot_pending_recovery_ranks()
+                    and not env._snapshot_active_recovery_ranks()
+                    and all(progress()[0][r][0] > before[r][0] for r in peers if r != 1)
+                ),
+                60,
+                "one isolated rank and all other devices recovered",
+            )
+            assert env.membership().wait() == [
+                (r, env_count - 1) for r in range(env_count) if r != 1
+            ]
+            steps, weight = progress()
+            _wait_until(
+                lambda: progress()[0][0][1] > steps[0][1] + 4,
+                20,
+                "survivor training after permanent failure",
+            )
+            assert progress()[1] > weight
+            drop_peers()
+            actor.stop().wait()
+            handles[2].wait()
+            env.shutdown()
+            rollout.stop().wait()
+            handles[1].wait()
+            rollout.shutdown()
+            actor.shutdown()
+            for channel in (data, metrics, requests, replies):
+                channel.close()
+        finally:
+            ray.shutdown()
+            for proc in reversed(procs.values()):
+                _stop_ray_node(*proc)
 
 
 def test_multi_node_dynamic_join_node_death_and_rejoin_e2e() -> None:

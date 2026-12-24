@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import sys
 import time
 from typing import TYPE_CHECKING, Union
 
@@ -20,7 +21,7 @@ from omegaconf.dictconfig import DictConfig
 
 from rlinf.runners.async_weight_sync_mixin import AsyncWeightSyncMixin
 from rlinf.runners.embodied_runner import EmbodiedRunner
-from rlinf.scheduler import Channel
+from rlinf.scheduler import Channel, ErrorPolicy
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.metric_utils import compute_evaluate_metrics
 from rlinf.utils.runner_utils import check_progress
@@ -40,6 +41,8 @@ if TYPE_CHECKING:
 
 
 class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
+    supports_elastic_env = True
+
     def __init__(
         self,
         cfg: DictConfig,
@@ -133,15 +136,19 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
         rollout_handle: Handle | None = None
         reward_handle: Handle | None = None
         actor_handle: Handle | None = None
-        stopped_normally = False
+        elastic = self.cfg.runner.get("enable_elastic_env", False)
         try:
             self.rollout.set_global_step(self.global_step).wait()
-            self.env.set_global_step(self.global_step).wait()
+            if not elastic:
+                self.env.set_global_step(self.global_step).wait()
             # Rollout must start from the actor's exact initial/resumed weights, so
             # this first sync always blocks even when overlap is enabled.
             self.update_rollout_weights()
 
-            env_handle = self.env.interact(
+            env = (
+                self.env.on_error(ErrorPolicy.RECOVER_OR_PRUNE) if elastic else self.env
+            )
+            env_handle = env.interact(
                 input_channel=self.env_channel,
                 rollout_channel=self.rollout_channel,
                 reward_channel=self.reward_channel,
@@ -299,20 +306,52 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
             # Let any in-flight non-blocking sync land before the workers go away.
             self.drain_pending_rollout_weight_sync()
 
-            self.env.stop().wait()
-            self.rollout.stop().wait()
-            self.actor.stop().wait()
-            if self.reward is not None:
-                self.reward.stop().wait()
-                reward_handle.wait()
-            env_handle.wait()
-            rollout_handle.wait()
-            actor_handle.wait()
-            stopped_normally = True
         finally:
-            if not stopped_normally and env_handle is not None:
-                try:
-                    self.env.stop().wait()
-                except BaseException as exc:
-                    self.logger.warning(f"Teardown step env.stop failed: {exc!r}")
-            self._finish_run()
+            try:
+                self._stop_workers(
+                    elastic, env_handle, rollout_handle, actor_handle, reward_handle
+                )
+            finally:
+                self._finish_run()
+
+    def _stop_workers(
+        self,
+        elastic: bool,
+        env_handle: Handle | None,
+        rollout_handle: Handle | None,
+        actor_handle: Handle | None,
+        reward_handle: Handle | None,
+    ) -> None:
+        """Stop all started loops before joining any of them."""
+        errors = []
+        stopped = []
+        for name, group, handle in (
+            ("env", self.env, env_handle),
+            ("rollout", self.rollout, rollout_handle),
+            ("actor", self.actor, actor_handle),
+            ("reward", self.reward, reward_handle),
+        ):
+            if handle is None:
+                continue
+            try:
+                if elastic and group is self.env:
+                    # Shutdown cancels pending replays. Its interact handle can
+                    # therefore fail even on a normal exit.
+                    group.shutdown()
+                    self._env_stopped = True
+                else:
+                    group.stop().wait()
+                    stopped.append((name, handle))
+            except BaseException as exc:
+                self.logger.warning(f"Failed to stop {name}: {exc!r}")
+                errors.append(exc)
+
+        # A loop whose stop failed may never return.
+        for name, handle in stopped:
+            try:
+                handle.wait()
+            except BaseException as exc:
+                self.logger.warning(f"Failed to join {name}: {exc!r}")
+                errors.append(exc)
+        if errors and sys.exc_info()[0] is None:
+            raise errors[0]

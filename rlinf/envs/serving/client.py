@@ -55,6 +55,10 @@ logger = logging.getLogger(__name__)
 EnvT = TypeVar("EnvT")
 
 
+class EnvShardMismatchError(ValueError):
+    """The resident environment or its slots do not match the assigned shard."""
+
+
 class _InProcessHTTPClient:
     """Zero-copy transport facade for an :class:`EnvClient` talking to its own in-process :class:`EnvServer`."""
 
@@ -472,7 +476,7 @@ class EnvClient(Generic[EnvT]):
         expected_total_num_processes: int | None,
     ) -> None:
         if expected_env_name is not None and env_name != expected_env_name:
-            raise ValueError(
+            raise EnvShardMismatchError(
                 f"Expected environment {expected_env_name!r}, "
                 f"but server at {self._seed_urls[0]!r} serves {env_name!r}."
             )
@@ -483,7 +487,7 @@ class EnvClient(Generic[EnvT]):
             if 0 <= self._requested_slot_id < len(slots):
                 check_slots = [slots[self._requested_slot_id]]
             else:
-                raise ValueError(
+                raise EnvShardMismatchError(
                     f"Requested slot_id={self._requested_slot_id} out of range for "
                     f"server with {len(slots)} slot(s)."
                 )
@@ -500,7 +504,7 @@ class EnvClient(Generic[EnvT]):
             for entry in check_slots
         )
         if not matched:
-            raise ValueError(
+            raise EnvShardMismatchError(
                 f"Shard metadata mismatch at {self._seed_urls[0]!r}: expected "
                 f"(seed_offset={expected_seed_offset}, "
                 f"total_num_processes={expected_total_num_processes}), "
@@ -687,9 +691,14 @@ class EnvClient(Generic[EnvT]):
         batch_size: int | None = None,
         group_id: str | None = None,
         is_start: bool | None = None,
+        wait_for_slot: bool = False,
         **kwargs: Any,
     ) -> tuple[Any, Any]:
-        """Reset this client's bound slot (acquiring a slot on first reset)."""
+        """Reset the environment, optionally waiting for a fixed slot on first use.
+
+        A replacement allows one lease expiry cycle plus the client timeout
+        for teardown. Errors from an actual reset propagate to the caller.
+        """
         await self.connect()
         effective_is_start = (
             is_start if is_start is not None else self._pending_is_start
@@ -698,6 +707,8 @@ class EnvClient(Generic[EnvT]):
         payload: dict[str, Any] = {"lease_id": self._lease_id}
         if self._local_slot_id is not None:
             payload["slot_id"] = self._local_slot_id
+            if wait_for_slot and not self._lease_active:
+                payload["wait_for_slot"] = True
         if seed is not None:
             payload["seed"] = seed
         if options is not None:
@@ -720,7 +731,28 @@ class EnvClient(Generic[EnvT]):
         for idx, target_url in enumerate(candidates):
             http = self._get_http_client(target_url)
             try:
-                reply = await http.post("/reset", payload, timeout_s=self._timeout_s)
+                loop = asyncio.get_running_loop()
+                deadline = None
+                while True:
+                    reply = await http.post(
+                        "/reset", payload, timeout_s=self._timeout_s
+                    )
+                    if not reply.get("slot_busy"):
+                        break
+                    # A live owner can keep heartbeating. Never extend this deadline.
+                    if deadline is None:
+                        deadline = (
+                            loop.time()
+                            + reply.get("lease_expiry_s", 0)
+                            + self._timeout_s
+                        )
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"EnvServer slot {self.slot_id} is still leased"
+                        )
+                    # Check once more after the final sleep, even for a short lease.
+                    await asyncio.sleep(min(0.5, remaining))
                 chosen_url = target_url
                 break
             except RPCError as exc:
@@ -1349,6 +1381,7 @@ class SyncEnvClient(Generic[EnvT]):
         batch_size: int | None = None,
         group_id: str | None = None,
         is_start: bool | None = None,
+        wait_for_slot: bool = False,
         **kwargs: Any,
     ) -> tuple[Any, Any]:
         return self._runner.run(
@@ -1359,6 +1392,7 @@ class SyncEnvClient(Generic[EnvT]):
                 batch_size=batch_size,
                 group_id=group_id,
                 is_start=is_start,
+                wait_for_slot=wait_for_slot,
                 **kwargs,
             )
         )

@@ -80,6 +80,10 @@ class RPCError(RuntimeError):
         self.status = int(status)
         self.message = str(message)
 
+    def __reduce__(self) -> tuple:
+        """Preserve the status and message when a worker returns this error."""
+        return type(self), (self.status, self.message)
+
 
 class WebSocketStream:
     """Bidirectional binary frame stream over an aiohttp WebSocket."""
@@ -2556,6 +2560,9 @@ class HTTPClient:
     def _fail_pending(
         self, pending: dict[int, asyncio.Future[Any]], exc: BaseException
     ) -> None:
+        # A stream EOF during an outstanding RPC means the peer disconnected.
+        if isinstance(exc, EOFError):
+            exc = ConnectionError(str(exc))
         items = list(pending.values())
         pending.clear()
         for fut in items:

@@ -44,6 +44,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -79,9 +80,13 @@ logger = logging.getLogger(__name__)
 
 
 async def _await_or_interrupt(awaitable: Any) -> Any:
-    """Await an env coroutine, mapping cooperative-stop KeyboardInterrupt to HTTP 499."""
+    """Distinguish device disconnects and cooperative stops from application errors."""
     try:
         return await awaitable
+    except ConnectionError as exc:
+        raise RPCError(HTTPStatus.SERVICE_UNAVAILABLE, str(exc)) from exc
+    except TimeoutError as exc:
+        raise RPCError(HTTPStatus.GATEWAY_TIMEOUT, str(exc)) from exc
     except KeyboardInterrupt as exc:
         raise RPCError(
             STOPPED_HTTP_STATUS,
@@ -132,13 +137,9 @@ class _SlotState:
     async def run_sync(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         loop = asyncio.get_running_loop()
         executor = self.ensure_executor()
-        try:
-            return await loop.run_in_executor(executor, lambda: fn(*args, **kwargs))
-        except KeyboardInterrupt as exc:
-            raise RPCError(
-                STOPPED_HTTP_STATUS,
-                str(exc) or "Environment operation interrupted by cooperative stop.",
-            ) from None
+        return await _await_or_interrupt(
+            loop.run_in_executor(executor, lambda: fn(*args, **kwargs))
+        )
 
     def shutdown_executor(self) -> None:
         if self.executor is not None:
@@ -297,6 +298,7 @@ class EnvServer:
         self._compression: CompressionCodec = compression
         self._device = _EnvInspector.normalize_device(device)
         self._lease_ttl_s = float(lease_ttl_s)
+        self._reap_interval_s = max(0.2, min(5.0, self._lease_ttl_s / 3.0))
         self._seed_offset = shard_cfg.seed_offset
         self._total_num_processes = shard_cfg.total_num_processes
         self._worker_info = shard_cfg.worker_info
@@ -1080,9 +1082,8 @@ class EnvServer:
         await asyncio.gather(*(asyncio.shield(t) for t in tasks))
 
     async def _reap_expired_leases_loop(self) -> None:
-        interval = max(0.2, min(5.0, self._lease_ttl_s / 3.0))
         while not self._closed:
-            await asyncio.sleep(interval)
+            await asyncio.sleep(self._reap_interval_s)
             if self._lease_lock is None:
                 continue
             now = time.monotonic()
@@ -1332,6 +1333,13 @@ class EnvServer:
                                 not target_slot.is_free
                                 and target_slot.owner_lease_id != lease_id
                             ):
+                                # A replacement may retry only before a reset has run.
+                                if body.get("wait_for_slot"):
+                                    return {
+                                        "slot_busy": True,
+                                        "lease_expiry_s": self._lease_ttl_s
+                                        + self._reap_interval_s,
+                                    }
                                 raise RPCError(
                                     409,
                                     f"Slot {slot_id} is already leased by another client.",

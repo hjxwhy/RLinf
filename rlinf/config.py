@@ -2702,6 +2702,33 @@ def validate_embodied_cfg(cfg):
                     "cluster.component_placement.reward_server."
                 )
 
+    if cfg.runner.get("enable_elastic_env", False):
+        if enable_eval or stage_num != 1:
+            raise ValueError(
+                "Elastic env training requires one pipeline stage and no synchronous evaluation."
+            )
+        if cfg.runner.get("enable_decoupled_mode", False) or cfg.runner.get(
+            "use_training_pipeline", False
+        ):
+            raise ValueError(
+                "Elastic env requests cannot use step-counted routing or training pipelines."
+            )
+        if (use_reward_model and not standalone_realworld) or algorithm_cfg.get(
+            "staleness_threshold"
+        ) is not None:
+            raise ValueError(
+                "Elastic env training requires local rewards and no fixed-step staleness threshold."
+            )
+        if cfg.rollout.get("enable_cuda_graph", False):
+            raise ValueError(
+                "Elastic env requests require variable inference batch sizes. Disable rollout.enable_cuda_graph."
+            )
+        profiling = cfg.cluster.get("profiling")
+        if profiling is not None and profiling.get("enabled", True):
+            raise ValueError(
+                "Elastic env training cannot run synchronized profiling across env workers."
+            )
+
     if cfg.runner.get("enable_decoupled_mode", False):
         assert stage_num == 1, (
             "enable_decoupled_mode requires rollout.pipeline_stage_num to be 1"
@@ -2779,6 +2806,13 @@ def validate_embodied_cfg(cfg):
 
     if not only_eval and algorithm_cfg.get("loss_type") != "embodied_refl":
         resolve_env_mode_cfg(cfg.env.train, "env.train", env_world_size)
+        if (
+            cfg.runner.get("enable_elastic_env", False)
+            and cfg.env.train.total_num_envs != env_world_size
+        ):
+            raise ValueError(
+                "Elastic env training requires one environment per worker."
+            )
         assert cfg.env.train.total_num_envs > 0, (
             "Total number of parallel environments for training must be greater than 0"
         )

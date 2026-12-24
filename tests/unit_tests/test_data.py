@@ -4849,6 +4849,7 @@ def test_decoupled_nonzero_resume_syncs_step_through_async_runners(monkeypatch):
 
     for runner_cls in (AsyncEmbodiedRunner, AsyncPPOEmbodiedRunner):
         runner = object.__new__(runner_cls)
+        runner.cfg = OmegaConf.create({"runner": {"enable_decoupled_mode": True}})
         runner.global_step = 7
         runner.max_steps = 10
         runner.session_server = None
@@ -5162,6 +5163,7 @@ def test_env_uses_mode_qualified_decoupled_response_tag():
 def test_async_env_worker_stop_cancels_pending_action_receive():
     async def run():
         worker = object.__new__(AsyncEnvWorker)
+        worker.elastic_env = False
         worker._accelerator_type = AcceleratorType.NO_ACCEL
         worker._timer_metrics = {}
         worker._interact_task = None

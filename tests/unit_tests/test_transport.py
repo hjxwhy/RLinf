@@ -3676,6 +3676,28 @@ def test_http_path_templates_and_response_status_across_all_transports(mode):
     asyncio.run(_run())
 
 
+def test_http_stream_disconnect_fails_pending_rpc():
+    """A client waiting for a reply must see the peer's disconnect."""
+
+    async def run():
+        server = HTTPServer()
+        entered = asyncio.Event()
+
+        @server.get("/slow")
+        async def slow():
+            entered.set()
+            await asyncio.Event().wait()
+
+        async with server, HTTPClient(server.url, transport="ws-stream") as client:
+            pending = asyncio.create_task(client.get("/slow"))
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            await next(iter(server._ws_connections.values())).close()
+            with pytest.raises(ConnectionError):
+                await asyncio.wait_for(pending, timeout=5)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("mode", ["connection", "ws-stream"])
 def test_http_concurrent_multiplexing_out_of_order(mode):
     """Concurrent RPCs on one HTTPClient complete out-of-order without head-of-line blocking."""

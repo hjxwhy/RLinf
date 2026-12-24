@@ -62,6 +62,7 @@ from rlinf.envs import (
     register_env,
 )
 from rlinf.envs.sandbox import ExecResult
+from rlinf.envs.serving.client import EnvShardMismatchError
 from rlinf.envs.sim.g1_mimic.constants import ACTION_DIM
 from rlinf.envs.utils import get_env_attr
 from rlinf.scheduler.connection.http import RPCError
@@ -683,13 +684,56 @@ def test_lease_isolation_rollback_release_and_no_batch_slot_deadlock():
             shard=ShardConfig(seed_offset=0, total_num_processes=1),
         ) as srv:
             bad = EnvClient(srv.url)
-            with pytest.raises(ValueError, match="Shard metadata mismatch"):
+            with pytest.raises(EnvShardMismatchError, match="Shard metadata mismatch"):
                 await bad.connect(
                     expected_env_name="VectorSimEnv",
                     expected_seed_offset=1,
                     expected_total_num_processes=2,
                 )
             await bad.close()
+
+    asyncio.run(_run())
+
+
+def test_lease_conflict_survives_ray_task_error_serialization():
+    from ray.exceptions import RayError, RayTaskError
+
+    error = RayTaskError(
+        "interact", "trace", RPCError(409, "slot busy"), proctitle="env", ip="127.0.0.1"
+    )
+    restored = RayError.from_bytes(error.to_bytes()).as_instanceof_cause()
+    assert isinstance(restored, RPCError)
+    assert restored.status == 409
+    assert restored.message == "slot busy"
+
+
+@pytest.mark.parametrize("ttl, timeout", [(0.6, 0.6), (0.15, 0.1)])
+def test_replacement_waits_for_fixed_slot_without_taking_an_active_lease(ttl, timeout):
+    async def _run():
+        async with EnvServer(CounterEnv, num_envs=2, lease_ttl_s=ttl) as srv:
+            async with (
+                EnvClient(srv.url, slot_id=1, heartbeat_interval_s=0) as old,
+                srv.client(slot_id=1, timeout_s=timeout) as replacement,
+                EnvClient(srv.url, slot_id=0, heartbeat_interval_s=ttl / 5) as peer,
+            ):
+                await old.reset(seed=1)
+                with pytest.raises(RPCError) as conflict:
+                    await replacement.reset()
+                assert conflict.value.status == 409
+                pending = asyncio.create_task(
+                    replacement.reset(seed=7, wait_for_slot=True)
+                )
+                assert (await peer.reset(seed=3))[0] == {"pos": 3}
+                await asyncio.sleep(0.1)
+                assert not pending.done()
+                obs, _ = await asyncio.wait_for(pending, timeout=4)
+                assert obs == {"pos": 7}
+                assert replacement.slot_id == 1
+                # A healthy peer retains its slot even after the expiry window.
+                async with srv.client(slot_id=0, timeout_s=timeout) as blocked:
+                    with pytest.raises(TimeoutError, match="still leased"):
+                        await asyncio.wait_for(blocked.reset(wait_for_slot=True), 4)
+                assert (await peer.step(1))[0] == {"pos": 4}
 
     asyncio.run(_run())
 
@@ -1053,13 +1097,10 @@ def test_env_worker_server_side_insert_delay_and_resident_server_release(monkeyp
             )
             await asyncio.to_thread(w.env_list[0].reset)
             await asyncio.to_thread(w.env_list[1].reset)
-            h_busy = await resident.client().health()
-            assert h_busy["active_slots"] == 2
-
-            # Teardown releases leases immediately so another client can reset right away.
-            await asyncio.to_thread(w._close_env_clients)
-            h_free = await resident.client().health()
-            assert h_free["active_slots"] == 0
+            async with resident.client() as probe:
+                assert (await probe.health())["active_slots"] == 2
+                await asyncio.to_thread(w._close_env_clients)
+                assert (await probe.health())["active_slots"] == 0
 
     asyncio.run(_run_resident())
 
@@ -1656,7 +1697,9 @@ def test_client_cleanup_on_close_slot_and_failed_connect():
         c = EnvClient.launch(CounterEnv, num_envs=1, num_slots=1)
         managed = c._managed_server
         assert managed is not None
-        with pytest.raises(ValueError, match="Expected environment 'wrong_env'"):
+        with pytest.raises(
+            EnvShardMismatchError, match="Expected environment 'wrong_env'"
+        ):
             await c.connect(expected_env_name="wrong_env")
         assert c._shared_clients == {}
         assert c._managed_server is None

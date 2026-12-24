@@ -98,7 +98,10 @@ def main(cfg) -> None:
     # Create env worker group
     env_placement = component_placement.get_strategy("env")
     env_group = AsyncEnvWorker.create_group(cfg).launch(
-        cluster, name=cfg.env.group_name, placement_strategy=env_placement
+        cluster,
+        name=cfg.env.group_name,
+        placement_strategy=env_placement,
+        **AsyncEnvWorker.recovery_options(cfg),
     )
 
     reward_group = None

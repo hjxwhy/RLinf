@@ -1734,6 +1734,9 @@ def _make_runner(runner_cls, actor: _Actor, rollout: _Rollout, no_wait: bool = F
 class _LifecycleWorker:
     """Worker-group stub for a zero-step runner lifecycle."""
 
+    def init_worker(self) -> _Handle:
+        return _Handle()
+
     def set_global_step(self, global_step: int) -> _Handle:
         return _Handle()
 
@@ -1821,8 +1824,9 @@ def test_blocking_weight_sync_allows_bucket_syncer() -> None:
     )
 
 
-def test_async_embodied_runner_startup_sync_is_blocking() -> None:
+def _lifecycle_runner(elastic: bool) -> AsyncEmbodiedRunner:
     runner = object.__new__(AsyncEmbodiedRunner)
+    runner.cfg = OmegaConf.create({"runner": {"enable_elastic_env": elastic}})
     runner.global_step = 0
     runner.max_steps = 0
     runner.session_server = None
@@ -1834,6 +1838,8 @@ def test_async_embodied_runner_startup_sync_is_blocking() -> None:
     runner.actor = _LifecycleWorker()
     runner.rollout = _LifecycleWorker()
     runner.env = _LifecycleWorker()
+    runner.env.on_error = MagicMock(return_value=runner.env)
+    runner.env.init_worker = MagicMock(return_value=_Handle())
     runner.env.shutdown = MagicMock()
     runner.reward = None
     runner.env_channel = None
@@ -1844,11 +1850,79 @@ def test_async_embodied_runner_startup_sync_is_blocking() -> None:
     runner.rollout_metric_channel = None
     runner.update_rollout_weights = MagicMock()
     runner.drain_pending_rollout_weight_sync = MagicMock()
+    return runner
 
+
+@pytest.mark.parametrize("elastic", [False, True])
+def test_async_embodied_runner_startup_sync_is_blocking(elastic) -> None:
+    runner = _lifecycle_runner(elastic)
+    runner.init_workers()
+    assert runner.env.init_worker.call_count == int(not elastic)
     runner.run()
 
+    if elastic:
+        from rlinf.scheduler import ErrorPolicy
+
+        runner.env.on_error.assert_called_once_with(ErrorPolicy.RECOVER_OR_PRUNE)
+    else:
+        runner.env.on_error.assert_not_called()
     runner.update_rollout_weights.assert_called_once_with()
     runner.drain_pending_rollout_weight_sync.assert_called_once_with()
+    runner.env.shutdown.assert_called_once_with()
+
+
+@pytest.mark.parametrize("failure", ["env", "rollout", "actor", "reward"])
+def test_async_runner_stops_other_workers_after_teardown_error(failure) -> None:
+    runner = _lifecycle_runner(elastic=True)
+    runner.reward = MagicMock()
+    runner.reward.compute_rewards_async.return_value = _Handle()
+    runner.actor.recv_rollout_trajectories = MagicMock(return_value=_Handle())
+    runner.rollout.generate = MagicMock(return_value=_Handle())
+    workers = {
+        "rollout": runner.rollout,
+        "actor": runner.actor,
+        "reward": runner.reward,
+    }
+    for worker in workers.values():
+        worker.stop = MagicMock(return_value=_Handle())
+    error = TimeoutError(failure)
+    if failure == "env":
+        runner.env.shutdown.side_effect = [error, None]
+    else:
+        workers[failure].stop.side_effect = error
+
+    with pytest.raises(TimeoutError) as exc:
+        runner.run()
+    assert exc.value is error
+    assert runner.env.shutdown.call_count == (2 if failure == "env" else 1)
+    for name, worker in workers.items():
+        worker.stop.assert_called_once_with()
+        if name != failure:
+            assert worker.stop.return_value.wait_calls == 1
+    assert runner.rollout.generate.return_value.is_done == (failure != "rollout")
+    assert runner.actor.recv_rollout_trajectories.return_value.is_done == (
+        failure != "actor"
+    )
+    assert runner.reward.compute_rewards_async.return_value.is_done == (
+        failure != "reward"
+    )
+    runner.metric_logger.finish.assert_called_once_with()
+
+
+def test_async_runner_preserves_error_during_partial_startup() -> None:
+    runner = _lifecycle_runner(elastic=True)
+    runner.actor.recv_rollout_trajectories = MagicMock(
+        side_effect=ValueError("startup")
+    )
+    runner.actor.stop = MagicMock()
+    runner.env.shutdown.side_effect = [TimeoutError("shutdown"), None]
+    runner.rollout.stop = MagicMock(return_value=_Handle())
+    with pytest.raises(ValueError, match="startup"):
+        runner.run()
+    assert runner.env.shutdown.call_count == 2
+    assert runner.rollout.stop.return_value.is_done
+    runner.actor.stop.assert_not_called()
+    runner.metric_logger.finish.assert_called_once_with()
 
 
 def test_rollout_request_completes_only_after_weights_are_applied() -> None:
