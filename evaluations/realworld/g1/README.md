@@ -96,6 +96,19 @@ Open the [dashboard](http://127.0.0.1:8765) on each robot PC once the evaluation
 
 This G1 adaptation combines [EXPO² action selection](https://arxiv.org/pdf/2612.09497#page=6) with [EXPO-FT visual replay](https://github.com/pd-perry/expo-ft). Each of three independent sets has a ResNetV2, a one-step editor and ten critics. The critics train their set's encoder on head and wrist views. Each set nominates one chunk, then all sets score the nominees. Only wrist poses and grippers receive edits.
 
+### Train during robot sessions
+
+Once the GPU head and both robots have joined Ray, run this on the GPU head. For one robot, use `--robots 1`. Add `--pico` before `--` for takeover with the PICO bridge.
+
+```bash
+bash evaluations/realworld/g1/gpu.sh --online-expo2-ft --robots 2 -- \
+    ft.runner.max_steps=10 ft.runner.checkpoint=outputs/expo2_ft/online.pt
+```
+
+Both robots start in preview. Each labeled episode with a complete window triggers an update, even if the other robot is idle. Each robot returns the executed commands and observations to rollout. Rollout forwards predictions and feedback to the same Actor channel used by `--collect`. The learning actor uses the same LeRobot dataset and archive as the collection actor. It samples from memory and sends updated weights to rollout. The next prediction can use new weights mid-episode. The first update activates EXPO², so check the new predictions in preview before authorizing further commands.
+
+By default the actor and rollout each load a model on GPU 0. For separate GPUs, start the head with both GPUs visible and `G1_HEAD_GPUS=2`, then run the command with `G1_ACTOR_GPU=1`. Set `ft.data.offline` to mix archived data with live replay. At the update limit, collection continues until the last session exits. To resume, set `ft.runner.resume=true` and increase `ft.runner.max_steps`. The live buffer starts empty.
+
 ### Train from an archive
 
 Point `data.offline` at the `online_lerobot` directory from a labeled `--lerobot` or `--pico` run. Replace `<run>` below. The single-GPU learner runs without Ray or robot connections.

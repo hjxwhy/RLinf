@@ -96,6 +96,19 @@ bash evaluations/realworld/g1/gpu.sh --pico
 
 G1 版本结合了 [EXPO² 的动作选择方法](https://arxiv.org/pdf/2612.09497#page=6)和 [EXPO-FT 的视觉回放训练方法](https://github.com/pd-perry/expo-ft)。三组网络各有一个 ResNetV2、一个单步动作编辑器和十个 critic。每组 critic 用头部和双腕图像训练本组的编码器。每组先提名一个动作块，再由三组共同评分。编辑器只调整双腕位姿和夹爪。
 
+### 在线训练
+
+两台机器人加入 Ray 后，在 GPU 节点启动在线训练。只有一台机器人时用 `--robots 1`。如需人工接管，先启动 PICO 桥接，再把 `--pico` 加在 `--` 前面。
+
+```bash
+bash evaluations/realworld/g1/gpu.sh --online-expo2-ft --robots 2 -- \
+    ft.runner.max_steps=10 ft.runner.checkpoint=outputs/expo2_ft/online.pt
+```
+
+两台机器人都从预览模式开始。任意一台的轨迹标注完成且包含完整窗口，actor 就能训练，不用等另一台。每台机器人把实际下发的指令和观测回传给 Rollout。Rollout 将预测和执行反馈发到与 `--collect` 共用的 Actor Channel。训练 Actor 复用采集模式的 LeRobot 数据集和归档逻辑，从内存采样，更新后向 Rollout 同步权重。首次更新后启用 EXPO²，同一条轨迹的下一次推理也可能用到新权重。请先在预览中检查新预测，再授权下发指令。
+
+默认 actor 和 rollout 各在 GPU 0 加载一份模型。双卡分开运行时，让 Ray 头节点能看到两张卡，启动头节点时设 `G1_HEAD_GPUS=2`，运行上面的命令时设 `G1_ACTOR_GPU=1`。用 `ft.data.offline` 指定要混采的历史归档。达到训练步数上限后，采集会持续到最后一台机器人退出。续训时加上 `ft.runner.resume=true` 并提高 `ft.runner.max_steps`，在线回放缓冲区会从空开始。
+
 ### 用归档数据离线训练
 
 用 `--lerobot` 或 `--pico` 采集并标注轨迹后，把 `data.offline` 指向该次运行的 `online_lerobot` 目录。将下方的 `<run>` 换成实际目录名。单卡训练不需要启动 Ray 或连接机器人。

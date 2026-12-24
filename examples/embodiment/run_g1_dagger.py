@@ -13,7 +13,7 @@
 # limitations under the License.
 
 
-"""Launch elastic G1 DAgger collection without training."""
+"""Launch elastic G1 DAgger collection with a collector or a learning actor."""
 
 import hydra
 import torch.multiprocessing as mp
@@ -52,6 +52,16 @@ def validate_online(cfg: DictConfig) -> None:
         raise ValueError(
             "G1 collection requires dashboard preview, manual labels and one synchronous action chunk per elastic step."
         )
+    if "ft" not in cfg:
+        return
+    if cfg.rollout.model.model_type != "starvla_qwen_mmdit":
+        raise ValueError("Online EXPO²-FT requires a StarVLA Qwen MMDiT policy.")
+    if cfg.rollout.model.get("expo2_ft_checkpoint") or cfg.rollout.model.get(
+        "expo2_ft_follow"
+    ):
+        raise ValueError("Online EXPO²-FT requires actor-owned weights.")
+    if cfg.weight_syncer.type != "bucket" or cfg.weight_syncer.bucket.load_instant:
+        raise ValueError("Online rollout requires staged bucket weight updates.")
 
 
 @hydra.main(version_base="1.3", config_path=None)
@@ -66,12 +76,21 @@ def main(cfg: DictConfig) -> None:
         or placement.get_world_size("actor") != 1
     ):
         raise ValueError("Collection requires one shared rollout and one actor.")
-    actor = DataCollectorActorWorker.create_group(cfg).launch(
+    if "ft" in cfg:
+        from rlinf.workers.actor.expo2_actor_worker import Expo2ActorWorker
+        from rlinf.workers.rollout.hf.expo2_rollout_worker import Expo2RolloutWorker
+
+        rollout_cls = Expo2RolloutWorker
+        actor_cls = Expo2ActorWorker
+    else:
+        rollout_cls = AsyncMultiStepRolloutWorker
+        actor_cls = DataCollectorActorWorker
+    actor = actor_cls.create_group(cfg).launch(
         cluster,
         name=cfg.actor.group_name,
         placement_strategy=placement.get_strategy("actor"),
     )
-    rollout = AsyncMultiStepRolloutWorker.create_group(cfg, placement).launch(
+    rollout = rollout_cls.create_group(cfg, placement).launch(
         cluster,
         name=cfg.rollout.group_name,
         placement_strategy=placement.get_strategy("rollout"),

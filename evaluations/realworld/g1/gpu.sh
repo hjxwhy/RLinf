@@ -8,6 +8,7 @@ source "$here/cluster.env"
 
 usage() {
     echo "Usage: gpu.sh --head-only | gpu.sh [--robots 1|2] [--rtc | --collect | --lerobot | --pico] [--observe-only] [--expo2-ft FILE]"
+    echo "  --online-expo2-ft [--pico] [--robots 1|2] [-- ft.runner.max_steps=...]  Train via the Actor channel."
     echo "  --train-expo2-ft data.offline=DIR [overrides...]  Fine-tune from LeRobot replay without Ray."
     echo "  --expo2-ft FILE  Load a fixed EXPO²-FT checkpoint for synchronous inference."
     echo "  --follow-expo2-ft FILE  Also pick up newly published weights between predictions."
@@ -24,6 +25,7 @@ head_only=false
 expo_checkpoint=
 expo_follow=false
 train_expo=false
+online_expo=false
 overrides=()
 if [[ ${1:-} == --train-expo2-ft ]]; then
     train_expo=true
@@ -43,6 +45,7 @@ while ! "$train_expo" && (( $# )); do
             fi
             robots=$2
             shift ;;
+        --online-expo2-ft) online_expo=true; collect=true ;;
         --) shift; overrides=("$@"); break ;;
         --collect|--lerobot) collect=true ;;
         --pico) pico=true; collect=true ;;
@@ -55,7 +58,13 @@ while ! "$train_expo" && (( $# )); do
     esac
     shift
 done
-if "$collect"; then
+if "$online_expo"; then
+    if [[ -n $expo_checkpoint || ${#flags[@]} != 0 ]]; then
+        echo "Online EXPO²-FT requires synchronous execution and actor-owned weights." >&2
+        exit 2
+    fi
+    flags+=(--online-expo2-ft)
+elif "$collect"; then
     flags+=(--collect)
 elif (( ${#overrides[@]} )); then
     usage >&2
@@ -110,7 +119,11 @@ if "$head_only"; then
         --disable-usage-stats
 fi
 
-backbone=${G1_BACKBONE_BACKEND:-vllm}
+default_backend=vllm
+if "$online_expo"; then
+    default_backend=eager
+fi
+backbone=${G1_BACKBONE_BACKEND:-$default_backend}
 if [[ "$backbone" != vllm && "$backbone" != eager ]]; then
     echo "Expected G1_BACKBONE_BACKEND=vllm or eager, got $backbone." >&2
     exit 2

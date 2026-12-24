@@ -9177,6 +9177,31 @@ def test_g1_two_machine_launchers(tmp_path, monkeypatch):
     assert dual.env.eval.override_cfg.dry_run
     from examples.embodiment.run_g1_dagger import validate_online
 
+    online_args = (
+        "--online-expo2-ft",
+        "--robots",
+        "2",
+        "--pico",
+        "--",
+        "ft.runner.max_steps=7",
+    )
+    assert str(_ROOT / "examples/embodiment/run_g1_dagger.py") in launch(
+        "gpu.sh", *online_args
+    )
+    online = evaluation(*online_args)
+    validate_online(online)
+    assert online.ft.runner.max_steps == 7
+    assert online.env.train.teleop == "pico" and online.env.train.override_cfg.dry_run
+    assert online.algorithm.dagger.online_lerobot.enabled
+    assert online.cluster.component_placement.actor.placement == 0
+    assert online.env.train.total_num_envs == 2 and online.runner.enable_elastic_env
+    for invalid in (
+        ("--rtc",),
+        ("--observe-only",),
+        ("--follow-expo2-ft", str(checkpoint)),
+    ):
+        with pytest.raises(subprocess.CalledProcessError):
+            launch("gpu.sh", "--online-expo2-ft", *invalid)
     collection = evaluation("--collect", "--robots", "2")
     assert collection.rollout.model.backbone_backend == "vllm"
     validate_online(collection)
@@ -9224,7 +9249,7 @@ def test_g1_two_machine_launchers(tmp_path, monkeypatch):
     env["G1_ROBOT_PYTHONPATH"] = "/home/robot/RLinf"
     pico = evaluation("--pico", "--robots", "2")
     assert OmegaConf.to_container(pico.algorithm) == OmegaConf.to_container(
-        collection.algorithm
+        online.algorithm
     )
     assert pico.env.train.teleop == "pico" and pico.env.train.smooth_intervene
     assert pico.env.eval.override_cfg.dry_run and not pico.runner.rtc.enabled

@@ -13,6 +13,7 @@ Run one G1 evaluation on a GPU head with preconfigured robot nodes.
   --dataset-dir DIR  Replay this dataset on each robot PC using the dataset YAML
   --observe-only     Lock the G1 dashboard to preview with no command publishers
   --collect         Save G1 DAgger episodes without training
+  --online-expo2-ft Train from labeled G1 episodes with an EXPO²-FT actor
   --rtc              Enable RTC replanning
   --base-vlm DIR     Local Qwen model directory
   --unnorm-key KEY   StarVLA normalization key (default 410_g1_without_ir_rec)
@@ -35,6 +36,7 @@ key=410_g1_without_ir_rec
 vlm=""
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 config=""
+online=false
 collect=false
 robots=""
 dataset=""
@@ -57,6 +59,7 @@ while (($#)); do
         --config) config="$(realpath -e "${2:?Missing evaluation YAML}")"; shift 2 ;;
         --dataset-dir) dataset="${2:?Missing dataset directory on robot PC}"; shift 2 ;;
         --collect) collect=true; shift ;;
+        --online-expo2-ft) online=true; collect=true; shift ;;
         --rtc) rtc=true; shift ;;
         --observe-only) observe=true; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -147,6 +150,10 @@ entry="$repo/evaluations/eval_embodied_agent.py"
 if "$collect"; then
     entry="$repo/examples/embodiment/run_g1_dagger.py"
     args+=("+algorithm=g1_dagger" "runner.enable_decoupled_mode=false")
+fi
+if "$online"; then
+    args+=("+ft=expo2_ft" "+cluster.component_placement.actor={node_group:gpu_server,placement:${G1_ACTOR_GPU:-0}}")
+elif "$collect"; then
     args+=("+cluster.component_placement.actor={node_group:node,placement:0}")
 fi
 exec python "$entry" \
