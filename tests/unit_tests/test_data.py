@@ -2873,6 +2873,52 @@ def test_pipeline_flushes_each_epoch_to_the_actor_specific_key():
         assert (2, epoch_id) not in collector._output._accumulators
 
 
+def test_elastic_collector_retires_only_the_replaced_producer():
+    cfg = _config(
+        runner={"enable_elastic_env": True}, env={"train": {"total_num_envs": 2}}
+    )
+    collector = _make(cfg, env_world_size=2)
+    a = TrajectoryKey(0, 0, 0, 0, 0, 1)
+    b = TrajectoryKey(0, 0, 1, 0, 0, 1)
+    replacement = TrajectoryKey(0, 0, 1, 0, 0, 2)
+    assert not _collect(collector, _policy(a, 1.0), _policy(b, 2.0))
+    assert not _collect(collector, _policy(replacement, 3.0), _env_part(b))
+    for key, expected in [(a, 1.0), (replacement, 3.0)]:
+        [(_, trajectory)] = _collect(
+            collector, _env_part(key, initial_transition=EnvTransition())
+        )
+        assert trajectory.actions.item() == expected
+
+
+def test_elastic_lerobot_discards_unfinished_episode_on_rejoin():
+    cfg = _config(
+        runner={"enable_elastic_env": True},
+        algorithm={"dagger": {"online_lerobot": {"enabled": True}}},
+        env={"train": {"max_steps_per_rollout_epoch": 2}},
+    )
+    collector = _make(cfg)
+    for generation in (1, 2):
+        key = TrajectoryKey(0, 0, 0, 0, 0, generation)
+        data = _episode_data()
+        data["truncations"][:] = generation == 2
+        data["infos_list"] = [
+            {
+                "intervene_flag": torch.tensor([True]),
+                "intervene_action": torch.tensor([[float(generation)]]),
+            }
+        ]
+        outputs = _collect(
+            collector,
+            _policy(key, external=True),
+            _env_part(key, episode_data=data, initial_transition=EnvTransition()),
+        )
+        if generation == 1:
+            assert not outputs
+    [(_, [[frame]])] = outputs
+    assert frame["intervene_flag"].item()
+    assert frame["actions"].item() == 2.0
+
+
 def test_online_lerobot_accepts_external_policy_actions_and_emits_shards():
     cfg = _config(
         algorithm={"dagger": {"online_lerobot": {"enabled": True}}},
@@ -2880,18 +2926,31 @@ def test_online_lerobot_accepts_external_policy_actions_and_emits_shards():
     collector = _make(cfg, actor_world_size=2)
     key = TrajectoryKey(3, 0, 0, 0, 0)
 
+    data = _episode_data()
+    data["truncations"][:] = True
+    data["infos_list"] = [
+        {
+            "intervene_flag": torch.tensor([True]),
+            "intervene_action": torch.tensor([[0.25]]),
+            "intervention_mask": np.array([[False, True]]),
+        }
+    ]
     outputs = _collect(
         collector,
         _policy(key, external=True),
         _env_part(
             key,
-            episode_data=_episode_data(),
+            episode_data=data,
             initial_transition=EnvTransition(),
         ),
     )
 
     assert len(outputs) == 2
     assert all(key == DEFAULT_KEY for key, _ in outputs)
+    [[frame]] = outputs[0][1]
+    assert frame["intervention_mask"].tolist() == [False, True]
+    assert frame["intervene_flag"].item()
+    assert frame["actions"].item() == 0.25
 
 
 def test_online_lerobot_accumulator_records_external_intervened_action():

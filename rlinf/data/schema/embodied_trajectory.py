@@ -31,11 +31,13 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Iterable, Iterator, TypeAlias
 
+import numpy as np
 import torch
 from omegaconf import DictConfig
 
 from rlinf.algorithms.registry import calculate_adv_and_returns
 from rlinf.data.schema.embodied_types import (
+    EndOfStream,
     EnvPart,
     EnvTransition,
     LeRobotChunk,
@@ -59,6 +61,7 @@ from rlinf.scheduler.worker.routing import CommMapper
 from rlinf.utils.distributed import masked_stats, normalize_from_stats
 from rlinf.utils.logging import get_logger
 from rlinf.utils.nested_dict_process import split_dict_to_chunk
+from rlinf.utils.obs_compression import decompress_obs
 from rlinf.utils.utils import (
     add_loss_weights,
     flatten_embodied_batch,
@@ -225,26 +228,63 @@ class TrajectoryCollector(Collector):
                 "TrajectoryCollector needs the run config. Pass cfg= when "
                 "creating the channel."
             )
+        self._elastic = ctx.cfg.runner.get("enable_elastic_env", False)
         self.plan = TrajectoryPlan.from_cfg(ctx.cfg)
-        source_batch_size = (
-            ctx.cfg.env.train.total_num_envs // self.plan.geometry.source_count
-        )
-        self._joiner = ChunkJoiner(source_batch_size=source_batch_size)
         # One collector owns joining; only final materialization varies by mode.
         output_types: dict[TrajectoryMode, type[TrajectoryOutput]] = {
             TrajectoryMode.ROLLOUT: RolloutOutput,
             TrajectoryMode.PIPELINE: PipelineOutput,
             TrajectoryMode.LEROBOT: LerobotOutput,
         }
-        self._output = output_types[self.plan.mode](ctx.cfg, self.plan.geometry)
+        output_cls = output_types[self.plan.mode]
+        if self._elastic:
+            self._output_cls = output_cls
+            self._cfg = ctx.cfg
+            self._streams: dict[int, tuple[int, ChunkJoiner, TrajectoryOutput]] = {}
+        else:
+            self._joiner = ChunkJoiner(
+                ctx.cfg.env.train.total_num_envs // self.plan.geometry.source_count
+            )
+            self._output = output_cls(ctx.cfg, self.plan.geometry)
 
     def collect(self, item: Any, key: str) -> Iterable[CollectedItem]:
         """Accept one part and yield any actor outputs it completes."""
         del key
-        for chunk in self._joiner.push(item):
+        if self._elastic and isinstance(item, EndOfStream):
+            yield DEFAULT_KEY, None
+            return
+        if self._elastic:
+            # A merged inference batch can contain different generations of
+            # different producers. Retire only the replaced source's state.
+            parts = item.split() if len(item.sources) > 1 else [item]
+            for part in parts:
+                producer = part.sources[0].key.producer
+                stream = self._streams.get(producer.rank)
+                if stream is None or producer.generation > stream[0]:
+                    stream = (
+                        producer.generation,
+                        ChunkJoiner(1),
+                        self._output_cls(self._cfg, self.plan.geometry),
+                    )
+                    self._streams[producer.rank] = stream
+                if producer.generation == stream[0]:
+                    yield from self._collect_part(part, stream[1], stream[2])
+            return
+        yield from self._collect_part(item, self._joiner, self._output)
+
+    def _collect_part(
+        self, item: TrajectoryPart, joiner: ChunkJoiner, output: TrajectoryOutput
+    ) -> Iterator[CollectedItem]:
+        for chunk in joiner.push(item):
+            data = chunk.env.transition.episode_data
+            if self._elastic and data is not None:
+                data["initial_observation"] = decompress_obs(
+                    data["initial_observation"]
+                )
+                data["obs_list"] = [decompress_obs(obs) for obs in data["obs_list"]]
             # Commit join state only after accumulation/materialization succeeds.
-            outputs = list(self._output.emit(chunk))
-            self._joiner.acknowledge(chunk.key)
+            outputs = list(output.emit(chunk))
+            joiner.acknowledge(chunk.key)
             yield from outputs
 
 
@@ -727,20 +767,29 @@ class LerobotOutput(TrajectoryOutput):
         if episode_data is None:
             raise ValueError("Online LeRobot segment is missing episode data.")
 
-        accumulator = self._accumulators.setdefault(
-            chunk.source,
-            LeRobotEpisodeAccumulator(
+        if chunk.source not in self._accumulators:
+            model = self._cfg.actor.model
+            self._accumulators[chunk.source] = LeRobotEpisodeAccumulator(
                 num_envs=self._cfg.env.train.total_num_envs // self._source_count,
                 only_success=self._only_success,
                 intervene_step_filter=self._intervene_step_filter,
-                num_action_chunks=self._cfg.actor.model.num_action_chunks,
-                action_dim=self._cfg.actor.model.action_dim,
-            ),
-        )
+                num_action_chunks=model.num_action_chunks,
+                action_dim=model.action_dim,
+            )
+        accumulator = self._accumulators[chunk.source]
         policy_output = chunk.policy.output
         accumulator.append_chunk_episode_data(
             policy_output=policy_output, **episode_data
         )
+        if self._cfg.runner.get("enable_elastic_env", False):
+            # Completed episodes survive a disconnect later in the same step.
+            # Empty shards would consume a dispatch slot without feeding an actor.
+            for episode in accumulator.drain_episodes():
+                for frame in episode:
+                    frame["env_rank"] = np.array([chunk.key.env_rank], dtype=np.int64)
+                if episode:
+                    yield DEFAULT_KEY, [episode]
+            return
         self._completed_keys.add(chunk.key)
 
         scope = (chunk.key.step_id, *chunk.source)

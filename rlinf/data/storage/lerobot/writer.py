@@ -162,6 +162,7 @@ class LeRobotDatasetWriter:
             has_intervene_flag="intervene_flag" in frame,
             has_segment_id="segment_id" in frame,
             has_intervention_mask="intervention_mask" in frame,
+            has_env_rank="env_rank" in frame,
             **options,
         )
 
@@ -182,6 +183,7 @@ class LeRobotDatasetWriter:
         has_intervene_flag: bool = True,
         has_segment_id: bool = False,
         has_intervention_mask: bool = False,
+        has_env_rank: bool = False,
     ) -> None:
         """
         Create a new LeRobot dataset.
@@ -207,6 +209,7 @@ class LeRobotDatasetWriter:
             has_intervene_flag: Whether to include per-frame human-intervention
                 flag (bool, shape ``(1,)``) in auto-generated features.
             has_intervention_mask: Include separate left and right intervention flags.
+            has_env_rank: Include the environment worker rank for independent robot sessions.
             has_segment_id: Whether to include per-frame ``segment_id``
                 (uint8, shape ``(1,)``) in auto-generated features. Used for
                 in-episode sub-task boundaries set by KeyboardStartEndWrapper.
@@ -254,6 +257,12 @@ class LeRobotDatasetWriter:
                     "dtype": "bool",
                     "shape": (2,),
                     "names": ["left", "right"],
+                }
+            if has_env_rank:
+                features["env_rank"] = {
+                    "dtype": "int64",
+                    "shape": (1,),
+                    "names": ["env_rank"],
                 }
             if has_segment_id:
                 features["segment_id"] = {

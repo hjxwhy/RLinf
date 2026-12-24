@@ -61,6 +61,25 @@ class TrajectoryKey:
     stage_id: int
     # Action-chunk index in [0, max_steps_per_rollout_epoch / C).
     chunk_id: int
+    # Zero on fixed routes. Replacing an elastic producer starts a new stream.
+    env_generation: int = 0
+
+    @property
+    def producer(self) -> "EnvProducer":
+        """Identify the worker incarnation that owns this chunk."""
+        return EnvProducer(self.env_rank, self.env_generation)
+
+
+class EndOfStream:
+    """Mark the end of a shared FIFO after every producer drains."""
+
+
+@dataclass(frozen=True)
+class EnvProducer:
+    """Register one independent environment stream and identify its reply queue."""
+
+    rank: int
+    generation: int
 
 
 @dataclass(frozen=True)
@@ -1538,6 +1557,8 @@ class LeRobotFrame:
     images: dict[str, np.ndarray] = field(default_factory=dict)
     # Whether an expert action replaced the policy action.
     intervene_flag: bool = False
+    # Per-hand ownership [left, right] for independent bimanual intervention.
+    intervention_mask: np.ndarray | None = None
     # Real-world recording segment local to the current episode.
     segment_id: int = 0
     # Success reported by this frame, or ``None`` when unavailable.
@@ -1557,7 +1578,7 @@ class LeRobotFrame:
         if action is None:
             return None
         action, intervene_flag = cls._executed_action(action, info, action_dim)
-        return cls.from_values(
+        frame = cls.from_values(
             observation=observation,
             action=action,
             task=None,
@@ -1565,6 +1586,9 @@ class LeRobotFrame:
             segment_id=segment_id,
             step_success=cls.success_from_info(info),
         )
+        if frame is not None and isinstance(info, dict) and "intervention_mask" in info:
+            frame.intervention_mask = LeRobotChunk._to_numpy(info["intervention_mask"])
+        return frame
 
     @classmethod
     def from_values(
@@ -1606,7 +1630,7 @@ class LeRobotFrame:
 
     def to_dict(self, *, episode_success: bool, done: bool) -> dict[str, Any]:
         """Return the frame schema consumed by the LeRobot dataset writer."""
-        return {
+        frame = {
             "state": self.state,
             "actions": self.action,
             "task": self.task,
@@ -1616,6 +1640,9 @@ class LeRobotFrame:
             "segment_id": np.array([self.segment_id], dtype=np.uint8),
             **self.images,
         }
+        if self.intervention_mask is not None:
+            frame["intervention_mask"] = self.intervention_mask
+        return frame
 
     @staticmethod
     def success_from_info(info: Any) -> bool | None:
@@ -1844,6 +1871,13 @@ class PolicyInput:
                 setattr(self, name, value.cpu().contiguous())
         if self.external_actions is not None:
             self.external_actions = self.external_actions.cpu().contiguous()
+
+    @property
+    def request_key(self) -> TrajectoryKey:
+        """Return the source of one unmerged request, including a final transition."""
+        if self.is_last:
+            return self.env_parts[0].sources[0].key
+        return self.sources[0].key
 
     @property
     def requires_inference(self) -> bool:
