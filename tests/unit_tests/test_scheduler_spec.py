@@ -2074,6 +2074,35 @@ class TestSchedulerRuntimeVerification:
         )
         assert total_events > 20
 
+    def test_partial_success_requires_explicit_isolation(self):
+        start = {
+            "event": "ar_call_start",
+            "group_name": "g",
+            "call_id": "c",
+            "target_ranks": [0, 1],
+            "max_restarts": -1,
+            "max_func_retries": -1,
+            "on_error": "recover_or_prune",
+        }
+        terminal = {
+            "event": "ar_rank_terminal",
+            "call_id": "c",
+            "rank": 0,
+            "isolated": True,
+        }
+        success = {"event": "ar_rank_resolved", "call_id": "c", "rank": 1}
+        end = {"event": "ar_call_end", "call_id": "c", "status": "ok"}
+        validate_scheduler_trace([start, terminal, success, end])
+        for invalid in (
+            [start, dict(terminal, isolated=False), success, end],
+            [dict(start, on_error="failover"), terminal, success, end],
+            [start, terminal, dict(terminal, rank=1), end],
+        ):
+            with pytest.raises(SpecViolationError, match=r"\[AR-5\]"):
+                validate_scheduler_trace(invalid)
+        with pytest.raises(SpecViolationError, match=r"\[AR-3\]"):
+            validate_scheduler_trace([start, terminal, dict(success, rank=0)])
+
     def test_detects_ar_and_co_invariant_violations(self):
         """Negative mutation tests for AR-1..AR-4 and CO-1..CO-3."""
         # AR-1: recovery after group_shutdown

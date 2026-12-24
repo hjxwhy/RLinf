@@ -79,6 +79,7 @@ class AutoRecoveryCallState:
     active_replay_ranks: set[int] = field(default_factory=set)
     resolved_ranks: set[int] = field(default_factory=set)
     terminal_ranks: set[int] = field(default_factory=set)
+    isolated_ranks: set[int] = field(default_factory=set)
     completed: bool = False
 
 
@@ -1124,6 +1125,8 @@ class SchedulerSpec:
             )
         call.active_replay_ranks.discard(rank)
         call.terminal_ranks.add(rank)
+        if rec.get("isolated") and call.on_error == "recover_or_prune":
+            call.isolated_ranks.add(rank)
 
     def _on_ar_call_end(self, idx: int, rec: dict[str, Any]) -> None:
         call_id = rec.get("call_id")
@@ -1140,6 +1143,10 @@ class SchedulerSpec:
             )
             if must_resolve_all:
                 missing = sorted(call.target_ranks - call.resolved_ranks)
+                # A partial result needs at least one success and an explicit
+                # isolation decision for every other target.
+                if call.resolved_ranks and call.isolated_ranks:
+                    missing = sorted(set(missing) - call.isolated_ranks)
                 if missing:
                     self._fail(
                         "AR-5",

@@ -74,6 +74,7 @@ from rlinf.scheduler.worker.worker_group import (
     WorkerGroupFunc,
     WorkerGroupFuncExecutionError,
     WorkerGroupFuncResult,
+    WorkerSetupError,
 )
 
 # ---------------------------------------------------------------------------
@@ -2287,6 +2288,180 @@ class TestWorkerGroupAutoRecovery:
             assert retired in release.call_args.args[0]
             assert not group._retiring_workers
 
+    def test_setup_error_from_retired_incarnation_replays_on_replacement(self):
+        group = self._make_group()
+        group._retry_exceptions = (ConnectionError,)
+        old = mock.Mock()
+        current = group._workers[0].worker
+        stale_ref = object()
+        fresh_ref = current.do_work.remote.return_value
+
+        def get(ref):
+            if ref is stale_ref:
+                raise WorkerSetupError("old device configuration")
+            assert ref is fresh_ref
+            return "new device"
+
+        with (
+            mock.patch("ray.wait", side_effect=lambda refs, **kw: (refs, [])),
+            mock.patch("ray.get", side_effect=get),
+            mock.patch("ray.is_initialized", return_value=False),
+        ):
+            call = WorkerGroupFuncResult(
+                group,
+                {0: stale_ref},
+                "do_work",
+                "EchoWorker",
+                [0],
+                (),
+                {},
+                1,
+                1,
+                failover=False,
+                dispatched_workers={0: old},
+                on_error=ErrorPolicy.RECOVER_OR_PRUNE,
+            )
+            assert call._done_event.wait(3)
+            assert call.wait() == ["new device"]
+            assert group._rank_to_worker()[0] is current
+            current.do_work.remote.assert_called_once_with()
+            group.shutdown()
+
+    @pytest.mark.parametrize("stage", ["launch", "register", "submit", "execute"])
+    def test_permanent_setup_error_only_removes_its_rank(self, stage):
+        from ray.exceptions import RayTaskError
+
+        group = self._make_group()
+        group._retry_exceptions = (ConnectionError, TimeoutError)
+        group._group_size = 2
+        group._cluster = mock.Mock()
+        group._placements_by_rank = {0: mock.Mock(cluster_node_rank=0)}
+        failed, healthy = group._workers
+        error = WorkerSetupError("bad calibration")
+        failed.worker.do_work.remote.side_effect = error
+        good_ref, bad_ref = object(), object()
+        refs = {1: good_ref}
+        needs_launch = stage in ("launch", "register")
+        if needs_launch:
+            group._workers.remove(failed)
+        elif stage == "execute":
+            refs[0] = bad_ref
+
+        def launch_worker(placements, *, staged):
+            if stage == "launch":
+                raise error
+            staged.append(failed)
+
+        def get(ref, **kwargs):
+            if ref is bad_ref:
+                raise RayTaskError(
+                    "do_work", "trace", error, ip="127.0.0.1", proctitle="test"
+                )
+            return "healthy"
+
+        with (
+            mock.patch.object(
+                group,
+                "_create_workers_from_placements",
+                side_effect=launch_worker,
+            ) as launch,
+            mock.patch.object(group, "_wait_for_worker_up", side_effect=error),
+            mock.patch.object(group, "_clear_dead_ranks_auto_recovery"),
+            mock.patch.object(group, "_refresh_survivors_after_unrecovered"),
+            mock.patch.object(group, "_shutdown_worker"),
+            mock.patch("ray.wait", side_effect=lambda refs, **kw: (refs[:1], refs[1:])),
+            mock.patch("ray.get", side_effect=get),
+            mock.patch("ray.is_initialized", return_value=False),
+            mock.patch.object(
+                WorkerGroupFuncResult, "_handle_unrecoverable_failure"
+            ) as terminate,
+        ):
+            result = WorkerGroupFuncResult(
+                group,
+                refs,
+                "do_work",
+                "EchoWorker",
+                [0, 1],
+                (),
+                {},
+                2,
+                2,
+                dispatched_workers={0: failed.worker, 1: healthy.worker},
+                on_error=ErrorPolicy.RECOVER_OR_PRUNE,
+            )
+            assert result._done_event.wait(4)
+            assert result.wait() == [None, "healthy"]
+            assert group._active_ranks() == [1]
+            assert launch.call_count == int(needs_launch)
+            assert not group._snapshot_pending_recovery_ranks()
+            assert failed.worker.do_work.remote.call_count == int(stage == "submit")
+            terminate.assert_not_called()
+            group.shutdown()
+
+    @pytest.mark.parametrize("pending", [True, False])
+    @pytest.mark.parametrize("sibling_policy", [None, ErrorPolicy.RECOVER_OR_PRUNE])
+    def test_isolated_call_ignores_late_success(self, pending, sibling_policy):
+        from scheduler_spec import validate_scheduler_trace
+
+        group = self._make_group()
+        group._max_restarts = group._max_func_retries = -1
+        group.interact = WorkerGroupFunc(group, "interact")
+        group.other = WorkerGroupFunc(group, "other")
+        old = group._workers[0].worker
+        entered, release = threading.Event(), threading.Event()
+        events = []
+
+        def wait(refs, *, num_returns, timeout):
+            if pending and refs[0] is old.other.remote.return_value:
+                assert timeout is not None
+                entered.set()
+                assert release.wait(5)
+                return [], refs
+            return refs[:1], refs[1:]
+
+        def get(ref):
+            if ref is old.other.remote.return_value:
+                entered.set()
+                assert release.wait(5)
+                return "late"
+            if ref is old.interact.remote.return_value:
+                raise WorkerSetupError("invalid device")
+            return "healthy"
+
+        with (
+            mock.patch.object(group, "_shutdown_worker"),
+            mock.patch("ray.is_initialized", return_value=False),
+            mock.patch("ray.wait", side_effect=wait),
+            mock.patch("ray.get", side_effect=get),
+            mock.patch(
+                "rlinf.scheduler.worker.worker_group.emit_scheduler_trace",
+                side_effect=lambda event, **kw: events.append(dict(event=event, **kw)),
+            ),
+            mock.patch.object(
+                WorkerGroupFuncResult, "_handle_unrecoverable_failure"
+            ) as terminate,
+        ):
+            try:
+                target = group.execute_on(0)
+                if sibling_policy:
+                    target = target.on_error(sibling_policy)
+                sibling = target.other()
+                assert entered.wait(2)
+                call = group.on_error(ErrorPolicy.RECOVER_OR_PRUNE).interact()
+                assert call._done_event.wait(2)
+                assert call.wait() == [None, "healthy"]
+                release.set()
+                sibling._wait_thread.join(2)
+                assert sibling.done()
+                with pytest.raises(WorkerGroupFuncExecutionError) as exc:
+                    sibling.wait()
+                assert isinstance(exc.value.last_exceptions[0], WorkerSetupError)
+                terminate.assert_not_called()
+                validate_scheduler_trace([e for e in events if "call_id" in e])
+            finally:
+                release.set()
+                group.shutdown()
+
     def test_channel_recovery_revisits_reserved_name_after_other_rank(self):
         from rlinf.scheduler import Channel
         from rlinf.scheduler.manager import WorkerManager
@@ -2365,6 +2540,85 @@ class TestWorkerGroupAutoRecovery:
             assert group._active_ranks() == [1]
             group.shutdown()
 
+    @pytest.mark.parametrize("failure", ["name", "constructor", "persistent", "bug"])
+    def test_launch_failure_requires_explicit_setup_error(self, failure):
+        from ray import exceptions
+
+        if failure == "name" and not hasattr(exceptions, "ActorAlreadyExistsError"):
+            pytest.skip("This Ray version has no typed actor name conflict")
+        group = self._make_group()
+        group._retry_exceptions = (exceptions.RayActorError, ConnectionError)
+        group._cluster = mock.Mock()
+        group._placements_by_rank = {0: mock.Mock(cluster_node_rank=0)}
+        candidate = group._workers.pop(0)
+        attempts = []
+
+        def launch(placements, *, staged):
+            attempts.append(placements)
+            if failure == "bug":
+                raise ValueError("unexpected application value")
+            if failure == "name" and len(attempts) <= 4:
+                raise exceptions.ActorAlreadyExistsError("still reserved")
+            staged.append(candidate)
+
+        def get(ref, **kwargs):
+            if ref is candidate.worker._is_ready.remote.return_value and (
+                failure == "persistent"
+                or (failure == "constructor" and len(attempts) <= 4)
+            ):
+                raise exceptions.RayActorError(actor_init_failed=True)
+            return "ok"
+
+        with (
+            mock.patch.object(group, "_create_workers_from_placements", launch),
+            mock.patch.object(group, "_wait_for_worker_up"),
+            mock.patch.object(
+                group,
+                "_refresh_live_workers_state",
+                side_effect=lambda joining: group._workers.append(joining),
+            ),
+            mock.patch.object(group, "_clear_dead_ranks_auto_recovery"),
+            mock.patch.object(group, "_refresh_survivors_after_unrecovered"),
+            mock.patch.object(group, "_shutdown_worker"),
+            mock.patch("ray.wait", side_effect=lambda refs, **kw: (refs[:1], refs[1:])),
+            mock.patch("ray.get", side_effect=get),
+            mock.patch("ray.is_initialized", return_value=False),
+            mock.patch.object(
+                WorkerGroupFuncResult, "AUTO_RECOVERY_RETRY_INTERVAL_S", 0.01
+            ),
+        ):
+            result = WorkerGroupFuncResult(
+                group,
+                {1: object()},
+                "do_work",
+                "EchoWorker",
+                [0, 1],
+                (),
+                {},
+                4 if failure == "persistent" else -1,
+                -1,
+                failover=False,
+                on_error=ErrorPolicy.RECOVER_OR_PRUNE,
+            )
+            try:
+                assert result._done_event.wait(3)
+                if failure in ("bug", "persistent"):
+                    with pytest.raises(WorkerGroupFuncExecutionError) as exc:
+                        result.wait()
+                    error = exc.value.last_exceptions[0]
+                    if failure == "bug":
+                        assert type(error) is ValueError
+                        assert len(attempts) == 1
+                    else:
+                        assert isinstance(error, exceptions.RayActorError)
+                        assert len(attempts) == 4
+                else:
+                    assert result.wait() == ["ok", "ok"]
+                    assert len(attempts) == 5
+                assert not group._cancelled_recovery_ranks
+            finally:
+                group.shutdown()
+
     @pytest.mark.parametrize("failure", ["timeout", "connect", "actor", "bug"])
     def test_update_state_preserves_command_failure_kind(self, failure):
         from ray.exceptions import RayActorError, RayTaskError
@@ -2420,6 +2674,134 @@ class TestWorkerGroupAutoRecovery:
             with pytest.raises(RuntimeError if failure == "bug" else ConnectionError):
                 group._refresh_live_workers_state(joining=joining)
             assert group._active_ranks() == [1]
+
+    @pytest.mark.parametrize("pending", [False, True])
+    @pytest.mark.parametrize("sibling_policy", [None, ErrorPolicy.RECOVER_OR_PRUNE])
+    def test_isolation_precedes_sibling_failure_and_rank_reuse(
+        self, pending, sibling_policy
+    ):
+        from rlinf.scheduler.manager import WorkerManager
+
+        group = self._make_group()
+        group._max_restarts = group._max_func_retries = -1
+        group._retry_exceptions = (ConnectionError,)
+        group._cluster = mock.Mock()
+        group._placements_by_rank = {0: mock.Mock(cluster_node_rank=0)}
+        old = group._workers[0]
+        if pending:
+            group._workers.remove(old)
+            group._pending_recovery_ranks.add(0)
+        replacement = group.WorkerRank(mock.Mock(), 0, generation=3)
+        group.interact = WorkerGroupFunc(group, "interact")
+        group.other = WorkerGroupFunc(group, "other")
+        started, reject, paused, resume = (threading.Event() for _ in range(4))
+        consume = WorkerGroupFuncResult._consume_replay_decision
+
+        def delayed_consume(call, *args, **kwargs):
+            refs, terminal = consume(call, *args, **kwargs)
+            if terminal and call._func_name == "interact":
+                paused.set()
+                assert resume.wait(5)
+            return refs, terminal
+
+        def launch(*args, **kwargs):
+            started.set()
+            assert reject.wait(5)
+            raise WorkerSetupError("invalid device")
+
+        def get(ref):
+            if ref is old.worker.interact.remote.return_value:
+                raise ConnectionError("lost")
+            return "healthy"
+
+        with (
+            mock.patch.object(group, "_create_workers_from_placements", launch),
+            mock.patch.object(group, "_clear_dead_ranks_auto_recovery"),
+            mock.patch.object(group, "_refresh_survivors_after_unrecovered"),
+            mock.patch.object(group, "_shutdown_worker"),
+            mock.patch.object(group, "sync_worker_state", return_value=[]),
+            mock.patch.object(
+                group,
+                "_launch_placements",
+                side_effect=lambda ps: group._workers.append(replacement),
+            ),
+            mock.patch.object(WorkerManager, "get_proxy") as manager,
+            mock.patch.object(
+                WorkerGroupFuncResult, "_consume_replay_decision", delayed_consume
+            ),
+            mock.patch.object(
+                WorkerGroupFuncResult, "_handle_unrecoverable_failure"
+            ) as terminate,
+            mock.patch("ray.wait", side_effect=lambda refs, **kw: (refs[:1], refs[1:])),
+            mock.patch("ray.get", side_effect=get),
+            mock.patch("ray.is_initialized", return_value=False),
+        ):
+            try:
+                call = group.on_error(ErrorPolicy.RECOVER_OR_PRUNE).interact()
+                assert started.wait(3)
+                target = group.execute_on(0)
+                if sibling_policy:
+                    target = target.on_error(sibling_policy)
+                sibling = target.other()
+                reject.set()
+                assert paused.wait(3)
+                sibling._wait_thread.join(3)
+                assert sibling.done()
+                with pytest.raises(WorkerGroupFuncExecutionError) as exc:
+                    sibling.wait()
+                assert isinstance(exc.value.last_exceptions[0], WorkerSetupError)
+                terminate.assert_not_called()
+                TestWorkerGroupAutoRecoveryIntegration._wait_until(
+                    lambda: not group._snapshot_active_recovery_ranks()
+                )
+                manager.return_value.get_group_registered_ranks.return_value = [0, 1]
+                strategy = mock.Mock()
+                strategy.get_placement.return_value = [mock.Mock(cluster_node_rank=0)]
+                assert group.scale_up(strategy) == [0]
+                resume.set()
+                assert call._done_event.wait(3)
+                assert call.wait() == [None, "healthy"]
+                assert group._rank_to_worker()[0] is replacement.worker
+                assert not group._cancelled_recovery_ranks
+                terminate.assert_not_called()
+            finally:
+                reject.set()
+                resume.set()
+                group.shutdown()
+
+    @pytest.mark.parametrize(
+        "cause", [WorkerSetupError("invalid device"), TypeError("bug")]
+    )
+    def test_isolation_preserves_errors_when_no_target_can_run(self, cause):
+        group = self._make_group()
+        group._retry_exceptions = (ConnectionError,)
+        ref = object()
+        with (
+            mock.patch.object(group, "_shutdown_worker"),
+            mock.patch("ray.wait", return_value=([ref], [])),
+            mock.patch("ray.get", side_effect=cause),
+            mock.patch("ray.is_initialized", return_value=False),
+        ):
+            result = WorkerGroupFuncResult(
+                group,
+                {0: ref},
+                "do_work",
+                "EchoWorker",
+                [0],
+                (),
+                {},
+                2,
+                2,
+                False,
+                on_error=ErrorPolicy.RECOVER_OR_PRUNE,
+                dispatched_workers={0: group._workers[0].worker},
+            )
+            assert result._done_event.wait(3)
+            with pytest.raises(WorkerGroupFuncExecutionError) as exc:
+                result.wait()
+            assert exc.value.last_exceptions[0] is cause
+            assert (0 in group._active_ranks()) == isinstance(cause, TypeError)
+            group.shutdown()
 
     def test_shutdown_retries_only_unreleased_actors(self):
         group = self._make_group()

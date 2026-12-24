@@ -81,12 +81,19 @@ class ErrorPolicy(Enum):
         PRUNE: Bypass the group's ``max_restarts`` / ``max_func_retries``
             budgets, prune failed ranks on the first failure, and return
             ``None`` in their result slots without raising.
+        RECOVER_OR_PRUNE: Recover transient failures and isolate ranks with a
+            permanent setup error. Fail the call if every target is isolated.
 
     """
 
     FAILOVER = "failover"
     RAISE = "raise"
     PRUNE = "prune"
+    RECOVER_OR_PRUNE = "recover_or_prune"
+
+
+class WorkerSetupError(ValueError):
+    """A permanent configuration error confined to one worker."""
 
 
 def _validate_error_policy(policy: ErrorPolicy) -> ErrorPolicy:
@@ -1061,7 +1068,8 @@ class WorkerGroup(Generic[WorkerClsType]):
                 :attr:`ErrorPolicy.PRUNE` bypasses ``max_restarts`` /
                 ``max_func_retries``, prunes failed ranks on the first failure,
                 and returns ``None`` in their slots without raising. Defaults
-                to the group's settings.
+                to the group's settings. :attr:`ErrorPolicy.RECOVER_OR_PRUNE`
+                isolates permanent per-rank setup errors during recovery.
 
         Returns:
             _WorkerGroupCallProxy: Scoped call view bound to ``ranks`` and
@@ -1094,7 +1102,9 @@ class WorkerGroup(Generic[WorkerClsType]):
                 first failure without killing the driver or pruning the
                 worker), or :attr:`ErrorPolicy.PRUNE` (bypass
                 ``max_restarts`` / ``max_func_retries``, prune failed ranks on
-                the first failure, and return ``None`` without raising).
+                the first failure, and return ``None`` without raising), or
+                :attr:`ErrorPolicy.RECOVER_OR_PRUNE` (recover transient errors
+                and isolate permanent per-rank setup errors).
 
         Returns:
             _WorkerGroupCallProxy: Scoped call view bound to ``policy``.
@@ -1300,6 +1310,35 @@ class WorkerGroup(Generic[WorkerClsType]):
         for result in self._snapshot_inflight_results():
             if result is not exclude:
                 result._mark_ranks_terminal_forced(ranks)
+
+    def _isolate_setup_failure(
+        self, rank: int, error: Exception, *, failed_worker: Any
+    ) -> bool:
+        """Retire one failed incarnation before exposing its rank to new calls."""
+        with self._lifecycle_lock, self._membership_lock:
+            # An unpublished launch has no handle and can only own an empty slot.
+            if self._rank_to_worker().get(rank) != failed_worker:
+                return False
+            calls = self._snapshot_inflight_results()
+            if not any(call._accepts_isolation(rank) for call in calls):
+                return False
+            with self._recovery_state_lock:
+                if self._is_shut_down or rank in self._cancelled_recovery_ranks:
+                    return False
+                self._cancelled_recovery_ranks.add(rank)
+                self._pending_recovery_ranks.discard(rank)
+            if failed_worker is not None:
+                self._scale_down_impl([rank], force=True, defer_shutdown=True)
+            # Decide once for all observers. Ordinary RPCs keep a handle error
+            # without initiating driver failover for this isolated incarnation.
+            for call in calls:
+                call._mark_ranks_terminal_forced([rank], setup_error=error)
+        Worker.logger.error(
+            f"Isolating {self._worker_group_name}:{rank} after setup failure: {error}"
+        )
+        if failed_worker is not None:
+            self._trigger_recovery(rank)
+        return True
 
     def _scale_down_impl(
         self,
@@ -2018,11 +2057,13 @@ class WorkerGroup(Generic[WorkerClsType]):
 
     def _classify_failure(
         self, error: Exception, phase: Literal["execute", "launch", "submit"]
-    ) -> Literal["retry", "fail"]:
-        """Decide whether a failure is eligible for another recovery attempt."""
+    ) -> Literal["retry", "isolate", "fail"]:
+        """Classify one failure before applying the caller's isolation policy."""
         allowed = self._retry_exceptions
         if isinstance(error, ray.exceptions.RayTaskError):
             error = error.cause
+        if isinstance(error, WorkerSetupError):
+            return "isolate"
         if allowed is None:
             if phase == "submit" and not isinstance(
                 error, ray.exceptions.RayActorError
@@ -2124,6 +2165,10 @@ class WorkerGroup(Generic[WorkerClsType]):
                         self._refresh_survivors_after_unrecovered([rank])
                 action = self._classify_failure(exc, "launch")
                 with self._lifecycle_lock:
+                    if action == "isolate" and self._isolate_setup_failure(
+                        rank, exc, failed_worker=None
+                    ):
+                        continue
                     for result in self._snapshot_inflight_results():
                         result._record_replay_failure(
                             rank, exc, retry=action == "retry"
@@ -2667,7 +2712,7 @@ class WorkerGroupFunc:
     ):
         """Dispatch the function with explicit per-call ranks and error policy."""
         effective_on_error = on_error
-        if effective_on_error is ErrorPolicy.PRUNE:
+        if effective_on_error in (ErrorPolicy.PRUNE, ErrorPolicy.RECOVER_OR_PRUNE):
             self._worker_group._require_owner(f"use {effective_on_error}")
         refs_by_rank: dict[int, ray.remote_function.RemoteFunction] = {}
         dispatched_workers: dict[int, Any] = {}
@@ -2676,7 +2721,7 @@ class WorkerGroupFunc:
                 raise RuntimeError(
                     f"Cannot dispatch {self._func_name} after shutdown()"
                 )
-            if effective_on_error is None:
+            if effective_on_error in (None, ErrorPolicy.RECOVER_OR_PRUNE):
                 effective_failover = self._worker_group._failover
                 effective_max_restarts = self._worker_group._max_restarts
                 effective_max_func_retries = self._worker_group._max_func_retries
@@ -2701,6 +2746,11 @@ class WorkerGroupFunc:
             recovery_enabled = (
                 effective_max_restarts != 0 and effective_max_func_retries != 0
             )
+            if (
+                effective_on_error is ErrorPolicy.RECOVER_OR_PRUNE
+                and not recovery_enabled
+            ):
+                raise ValueError("RECOVER_OR_PRUNE requires automatic recovery.")
             rank_worker_info_map = {
                 worker_info.rank: worker_info
                 for worker_info in self._worker_group._workers
@@ -2833,6 +2883,7 @@ class WorkerGroupFuncResult:
         # Ranks whose result this call has already collected.
         self._resolved_ranks: set[int] = set()
         self._terminal_ranks: set[int] = set()
+        self._isolated_ranks: set[int] = set()
         self._cancelled_ranks: set[int] = set()
         self._replay_condition = threading.Condition(self._state_lock)
 
@@ -2954,18 +3005,21 @@ class WorkerGroupFuncResult:
                             max_restarts=self._max_restarts,
                         )
 
-    def _mark_terminal(self, rank: int) -> None:
+    def _mark_terminal(self, rank: int, *, isolated: bool = False) -> None:
         """Commit one terminal outcome while holding the result condition."""
         if rank in self._resolved_ranks or rank in self._terminal_ranks:
             return
         self._ranks_waiting_for_replay.discard(rank)
         self._failed_ranks.discard(rank)
         self._terminal_ranks.add(rank)
+        if isolated:
+            self._isolated_ranks.add(rank)
         emit_scheduler_trace(
             "ar_rank_terminal",
             call_id=self._call_id,
             group_name=self._worker_group._worker_group_name,
             rank=rank,
+            isolated=isolated,
         )
         self._replay_condition.notify_all()
 
@@ -2995,6 +3049,14 @@ class WorkerGroupFuncResult:
                 refs = self._schedule_on_ranks([rank])
             except Exception as exc:
                 action = self._worker_group._classify_failure(exc, "submit")
+                if (
+                    action == "isolate"
+                    and self._on_error is ErrorPolicy.RECOVER_OR_PRUNE
+                    and self._worker_group._isolate_setup_failure(
+                        rank, exc, failed_worker=self._dispatched_workers_by_rank[rank]
+                    )
+                ):
+                    continue
                 actor_lost = isinstance(exc, ray.exceptions.RayActorError)
                 if actor_lost:
                     self._worker_group._evict_failed_worker_for_recovery(
@@ -3061,8 +3123,22 @@ class WorkerGroupFuncResult:
                 ):
                     self._mark_terminal(rank)
 
-    def _mark_ranks_terminal_forced(self, ranks: list[int]) -> None:
-        """Cancel future retries of a running call."""
+    def _accepts_isolation(self, rank: int) -> bool:
+        """Whether this call still owns a recoverable target at this rank."""
+        with self._state_lock:
+            return (
+                self._on_error is ErrorPolicy.RECOVER_OR_PRUNE
+                and rank in self._target_ranks
+                and rank not in self._resolved_ranks
+                and rank not in self._terminal_ranks
+                and rank not in self._cancelled_ranks
+                and not self._wait_done
+            )
+
+    def _mark_ranks_terminal_forced(
+        self, ranks: list[int], *, setup_error: Exception | None = None
+    ) -> None:
+        """Isolate immediately, or cancel future retries of a running call."""
         with self._replay_condition:
             for rank in ranks:
                 if (
@@ -3070,6 +3146,16 @@ class WorkerGroupFuncResult:
                     or rank in self._resolved_ranks
                     or rank in self._terminal_ranks
                 ):
+                    continue
+                if setup_error is not None and self._recovery_enabled():
+                    # All recovery calls lose this incarnation. Only callers
+                    # that opted into pruning may return a partial result.
+                    self._pending_replay_refs.pop(rank, None)
+                    self._last_errors[rank] = setup_error
+                    isolated = self._accepts_isolation(rank)
+                    if not isolated:
+                        self._cancelled_ranks.add(rank)
+                    self._mark_terminal(rank, isolated=isolated)
                     continue
                 # Explicit scale-down still allows an already submitted RPC to succeed.
                 self._cancelled_ranks.add(rank)
@@ -3098,12 +3184,17 @@ class WorkerGroupFuncResult:
         if not self._recovery_enabled():
             return True
         with self._state_lock:
-            return bool(set(ranks) - self._cancelled_ranks)
+            failed = set(ranks) - self._cancelled_ranks
+            if not failed or not failed.issubset(self._isolated_ranks):
+                return bool(failed)
+        group = self._worker_group
+        with group._membership_lock:
+            return not group._workers and not group._snapshot_pending_recovery_ranks()
 
     def _finalize_failure(self, failed_ranks: list[int]) -> None:
         reason = (
             "failed"
-            if self._on_error is ErrorPolicy.RAISE
+            if self._on_error in (ErrorPolicy.RAISE, ErrorPolicy.RECOVER_OR_PRUNE)
             else "failed after exhausting recovery budget"
         )
         with self._state_lock:
@@ -3234,7 +3325,7 @@ class WorkerGroupFuncResult:
                     unresolved_ranks.difference_update(newly_terminal)
                     if newly_terminal:
                         with self._state_lock:
-                            failed = self._terminal_ranks.copy()
+                            failed = self._terminal_ranks - self._isolated_ranks
                         if self._should_failover(failed):
                             self._finalize_failure(sorted(failed))
                             return
@@ -3244,6 +3335,13 @@ class WorkerGroupFuncResult:
                         ref_to_rank[ref] = rank
 
                 if pending_refs:
+                    # A sibling RPC may isolate a rank whose Ray ref never returns.
+                    if recovery:
+                        with self._state_lock:
+                            for rank in self._terminal_ranks.intersection(pending_refs):
+                                ref_to_rank.pop(pending_refs.pop(rank))
+                        if not pending_refs:
+                            continue
                     timeout = self.AUTO_RECOVERY_RETRY_INTERVAL_S if recovery else None
                     ready_refs, _ = ray.wait(
                         list(pending_refs.values()),
@@ -3298,8 +3396,17 @@ class WorkerGroupFuncResult:
                                 error, "execute"
                             )
                             if not cancelled and action != "retry":
-                                self._finalize_failure([rank])
-                                return
+                                if (
+                                    self._on_error is not ErrorPolicy.RECOVER_OR_PRUNE
+                                    or action != "isolate"
+                                ):
+                                    self._finalize_failure([rank])
+                                    return
+                                if self._worker_group._isolate_setup_failure(
+                                    rank, error, failed_worker=failed_worker
+                                ):
+                                    continue
+                                # A newer incarnation owns the slot. Replay the stale call there.
 
                             def _record_recovery_failure(
                                 _rank: int = rank,
@@ -3350,7 +3457,9 @@ class WorkerGroupFuncResult:
 
             if recovery:
                 with self._state_lock:
-                    failed = self._terminal_ranks.copy()
+                    failed = self._terminal_ranks - self._isolated_ranks
+                    if self._isolated_ranks and not self._resolved_ranks:
+                        failed.update(self._isolated_ranks)
                 if failed:
                     self._finalize_failure(sorted(failed))
                     return
