@@ -464,7 +464,7 @@ class Cluster:
                 initial_nodes,
                 initial_node_groups,
                 self._cluster_cfg,
-                self._requested_num_nodes,
+                node_probe.excluded_node_ids,
             )
             self._device_lock_manager_actor = self._launch_manager_actor(
                 DeviceLockManager, manager_node, runtime_env

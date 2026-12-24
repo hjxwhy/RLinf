@@ -14,7 +14,10 @@
 
 import os
 import time
-from typing import TypeVar
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, TypeVar
 
 import ray
 from ray._private import worker
@@ -22,10 +25,44 @@ from ray._private import worker
 from ..cluster import Cluster, ClusterEnvVar
 
 ManagerClsType = TypeVar("ManagerClsType")
+_rpc_budget: ContextVar[Callable[[], float] | None] = ContextVar(
+    "manager_rpc_budget", default=None
+)
+
+
+def _wait_for_rpc(refs: Any) -> Any:
+    """Poll the original submission so a slow reply never resends a command."""
+    remaining = _rpc_budget.get()
+    if remaining is None:
+        return ray.get(refs)
+    while True:
+        try:
+            return ray.get(refs, timeout=min(remaining(), 1.0))
+        except ray.exceptions.GetTimeoutError:
+            continue
+
+
+@contextmanager
+def manager_rpc_wait(remaining: Callable[[], float]) -> Iterator[Callable]:
+    """Bound nested manager calls in this recovery task without changing other callers."""
+    token = _rpc_budget.set(remaining)
+    try:
+        yield _wait_for_rpc
+    finally:
+        _rpc_budget.reset(token)
 
 
 class ManagerProxy:
     """Singleton proxy for the Manager class to handle remote calls."""
+
+    @staticmethod
+    def _invoke(method, args, kwargs, timeout: float | None) -> Any:
+        """Check cancellation before submitting a manager call, including retries."""
+        remaining = _rpc_budget.get()
+        if remaining is not None and timeout is None:
+            remaining()
+            return _wait_for_rpc(method.remote(*args, **kwargs))
+        return ray.get(method.remote(*args, **kwargs), timeout=timeout)
 
     def __init__(self, manager_cls: "type[Manager]", no_wait: bool):
         """Launch the Manager class as a remote actor if not already running."""
@@ -61,13 +98,13 @@ class ManagerProxy:
 
             def __call__(self, *args, **kwargs):
                 timeout = kwargs.pop("_manager_call_timeout", None)
+
+                def invoke():
+                    method = getattr(self._manager_proxy._manager, self._func_name)
+                    return self._manager_proxy._invoke(method, args, kwargs, timeout)
+
                 try:
-                    return ray.get(
-                        getattr(self._manager_proxy._manager, self._func_name).remote(
-                            *args, **kwargs
-                        ),
-                        timeout=timeout,
-                    )
+                    return invoke()
                 except ray.exceptions.GetTimeoutError:
                     raise
                 except Exception as e:
@@ -82,12 +119,7 @@ class ManagerProxy:
                     self._manager_proxy._manager = (
                         self._manager_proxy._wait_for_manager_actor(no_wait=True)
                     )
-                    return ray.get(
-                        getattr(self._manager_proxy._manager, self._func_name).remote(
-                            *args, **kwargs
-                        ),
-                        timeout=timeout,
-                    )
+                    return invoke()
 
         for func in sched_fun_list:
             setattr(self, func, ProxyMethod(func, self))
@@ -104,6 +136,10 @@ class ManagerProxy:
                     namespace=Cluster.NAMESPACE,
                 )
             except ValueError as e:
+                if _rpc_budget.get() is not None:
+                    raise ConnectionError(
+                        f"Manager {self._manager_cls.MANAGER_NAME} is unavailable"
+                    ) from e
                 if no_wait:
                     raise e
                 count += 1

@@ -61,6 +61,7 @@ class CommandManager(Manager):
                         rank=worker_address.rank,
                         function_name=fn_name,
                         success=False,
+                        target_lost=True,
                         error=reason.format(
                             addr=worker_address.get_name(), fn_name=fn_name
                         ),
@@ -212,6 +213,7 @@ class CommandManager(Manager):
                             rank=worker_address.rank,
                             function_name=cmd.function_name,
                             success=False,
+                            target_lost=True,
                             error=(
                                 f"Target worker {worker_address.get_name()} "
                                 f"incarnation ({target_unique_id}, gen={target_generation}) "

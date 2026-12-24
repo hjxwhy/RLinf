@@ -134,6 +134,8 @@ class WorkerCMDResponse:
     success: bool
     result: Any = None
     error: Optional[str] = None
+    target_lost: bool = False
+    transient: bool = False
 
 
 class WorkerMeta(type):
@@ -1302,11 +1304,16 @@ class Worker(metaclass=WorkerMeta):
                     target_unique_id=target_uid,
                     target_generation=target_gen,
                 )
-                command_manager.put_command(
-                    worker_address,
-                    request_message,
-                    requester_address=requester_address,
-                )
+                try:
+                    command_manager.put_command(
+                        worker_address,
+                        request_message,
+                        requester_address=requester_address,
+                    )
+                except Exception:
+                    if not no_return:
+                        cls._cleanup_cmd_request(command_manager, request_id)
+                    raise
 
         if not no_return:
             return cls.wait_for_cmd_responses(
@@ -2286,13 +2293,18 @@ class Worker(metaclass=WorkerMeta):
         except TimeoutError:
             pass
         finally:
-            try:
-                command_manager.cleanup_request(request_id)
-            except (ray.exceptions.RayError, ValueError, RuntimeError) as exc:
-                cls.logger.debug(
-                    f"Failed to clean up command request {request_id}: {exc}"
-                )
+            cls._cleanup_cmd_request(command_manager, request_id)
         return sorted(responses, key=lambda response: response.rank)
+
+    @classmethod
+    def _cleanup_cmd_request(
+        cls, command_manager: "CommandManager", request_id: str
+    ) -> None:
+        """Release partial requests independently of an expired recovery deadline."""
+        try:
+            command_manager.cleanup_request(request_id, _manager_call_timeout=1.0)
+        except (ray.exceptions.RayError, ValueError, RuntimeError) as exc:
+            cls.logger.debug(f"Failed to clean up command request {request_id}: {exc}")
 
     @classmethod
     def _wait_for_cmd_response(
@@ -2335,6 +2347,7 @@ class Worker(metaclass=WorkerMeta):
                     rank=self._rank,
                     function_name=cmd.function_name,
                     success=False,
+                    target_lost=True,
                     error=(
                         f"Command '{cmd.function_name}' targeted incarnation "
                         f"({cmd.target_unique_id}, gen={cmd.target_generation}), "
@@ -2363,7 +2376,10 @@ class Worker(metaclass=WorkerMeta):
                     success=True,
                     result=result,
                 )
-            except Exception:
+            except Exception as exc:
+                cause = (
+                    exc.cause if isinstance(exc, ray.exceptions.RayTaskError) else exc
+                )
                 return WorkerCMDResponse(
                     id=cmd.id,
                     worker_address=self._worker_address.get_name(),
@@ -2371,6 +2387,15 @@ class Worker(metaclass=WorkerMeta):
                     function_name=cmd.function_name,
                     success=False,
                     error=traceback.format_exc(),
+                    transient=isinstance(
+                        cause,
+                        (
+                            ConnectionError,
+                            TimeoutError,
+                            ray.exceptions.RayActorError,
+                            ray.exceptions.GetTimeoutError,
+                        ),
+                    ),
                 )
 
         while not self._cmd_dispatcher_stop_event.is_set():

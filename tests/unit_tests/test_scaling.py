@@ -4854,6 +4854,32 @@ class TestDynamicNodeJoinDiscovery:
             python_interpreter_path="/usr/bin/python3",
         )
 
+    def test_node_manager_rechecks_node_that_flapped_during_probe(self):
+        """The probe sees a short-lived third node between two identical polls."""
+        from rlinf.scheduler.manager.node_manager import NodeManager
+
+        head, peer, transient = [
+            self._make_node(i, str(i), f"10.0.0.{i + 1}") for i in range(3)
+        ]
+        alive = [{"NodeID": head.ray_id, "Alive": True}]
+        with (
+            mock.patch.object(NodeManager, "_start_monitor_thread"),
+            mock.patch.object(Cluster, "get_alive_nodes", return_value=alive),
+            mock.patch.object(
+                NodeManager,
+                "_refresh_nodes_from_ray",
+                side_effect=[([head, peer, transient], []), ([head, peer], [])],
+            ),
+        ):
+            # A node joining between the initial probe and manager startup is eligible.
+            alive.append({"NodeID": peer.ray_id, "Alive": True})
+            manager = NodeManager([head], [], None, ignored_startup_node_ids=set())
+            manager._device_lock_manager = mock.Mock()
+            manager._refresh_nodes_if_needed()
+            assert len(manager.get_nodes()[0]) == 3
+            manager._refresh_nodes_if_needed()
+            assert manager.get_nodes()[0] == [head, peer]
+
     def test_node_manager_discovers_joined_node_beyond_initial_num_nodes(self):
         """NodeManager must discover nodes joining after startup even when requested_num_nodes > 0."""
         from types import SimpleNamespace
@@ -4909,7 +4935,9 @@ class TestDynamicNodeJoinDiscovery:
                 return_value=SimpleNamespace(get_node_id=lambda: "node-head"),
             ),
         ):
-            nm = NodeManager([head], [], None, requested_num_nodes=1)
+            nm = NodeManager(
+                [head], [], None, ignored_startup_node_ids={"node-startup-extra"}
+            )
             nm._device_lock_manager = fake_lock_mgr
 
             # Startup extra node stays ignored when membership has not changed.
@@ -6312,6 +6340,7 @@ class TestFaultIsolationAndRebuildContracts:
             await cm.unregister_worker(addr, unique_id="uid-1")
             resp1 = await cm.get_response("req-1", nowait=True)
             assert resp1.success is False
+            assert resp1.target_lost
             assert "unregistered" in resp1.error
 
             # New incarnation registers; a late command targeting uid-1 is rejected immediately.
@@ -6326,6 +6355,7 @@ class TestFaultIsolationAndRebuildContracts:
             await cm.put_command(addr, stale_cmd)
             resp_stale = await cm.get_response("req-stale", nowait=True)
             assert resp_stale.success is False
+            assert resp_stale.target_lost
             assert "uid-1" in resp_stale.error
 
         asyncio.run(scenario())

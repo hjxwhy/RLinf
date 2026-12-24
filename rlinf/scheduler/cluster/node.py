@@ -358,6 +358,10 @@ class NodeProbe:
             node_info.node_rank != -1 for node_info in self._nodes
         )
         self._sort_nodes(cluster_num_nodes)
+        # Only nodes excluded from this probe belong to the startup exclusion set.
+        self.excluded_node_ids = {info["NodeID"] for info in node_infos} - {
+            node.ray_id for node in self._nodes
+        }
         self._configure_node_envs(head_env_vars=head_env_vars)
         if existing_nodes is not None:
             # Merge into stable node ranks FIRST (preserving dead node slots

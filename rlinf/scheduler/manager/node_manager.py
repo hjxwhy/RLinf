@@ -35,7 +35,7 @@ class NodeManager(Manager):
         nodes: list[NodeInfo],
         node_groups: list[NodeGroupInfo],
         cluster_cfg: Optional[ClusterConfig],
-        requested_num_nodes: int,
+        ignored_startup_node_ids: set[str],
     ):
         """Initialize the NodeManager.
 
@@ -43,7 +43,7 @@ class NodeManager(Manager):
             nodes (list[NodeInfo]): List of NodeInfo objects representing the nodes in the cluster
             node_groups (list[NodeGroupInfo]): List of NodeGroupInfo objects representing the node groups in the cluster
             cluster_cfg (Optional[ClusterConfig]): Configuration of the cluster.
-            requested_num_nodes (int): Configured node count. ``0`` means use all alive nodes.
+            ignored_startup_node_ids: Ray nodes excluded by the initial node count.
 
         """
         super().__init__()
@@ -51,15 +51,12 @@ class NodeManager(Manager):
         self._state_lock = threading.RLock()
         self._stop_event = threading.Event()
         self._monitor_thread: Optional[threading.Thread] = None
-        self._requested_num_nodes = requested_num_nodes
         self._nodes = nodes
         self._node_groups = node_groups
         self._cluster_cfg = cluster_cfg
         self._device_lock_manager = None
         self._alive_node_ids = {node.ray_id for node in nodes if node.alive}
-        self._ignored_startup_node_ids = {
-            node["NodeID"] for node in Cluster.get_alive_nodes() if node["Alive"]
-        } - self._alive_node_ids
+        self._ignored_startup_node_ids = ignored_startup_node_ids
         self._start_monitor_thread()
 
     def get_nodes(self):
@@ -133,12 +130,8 @@ class NodeManager(Manager):
             cluster_cfg = self._cluster_cfg
             previous_nodes = list(self._nodes)
         nodes, node_groups = self._refresh_nodes_from_ray(cluster_cfg)
-        self.update_nodes(
-            nodes,
-            node_groups,
-            cluster_cfg,
-            alive_node_ids=current_alive_node_ids,
-        )
+        # A node may join or leave between the membership check and the probe.
+        self.update_nodes(nodes, node_groups, cluster_cfg)
         self.on_node_changes(previous_nodes, nodes)
         self._logger.info(
             "Updated cluster node metadata after Ray node membership changed."
