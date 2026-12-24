@@ -20,7 +20,8 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import Any, Literal
+from uuid import uuid4
 
 import gymnasium as gym
 import numpy as np
@@ -32,9 +33,6 @@ from rlinf.utils.logging import get_logger
 
 from .action_codec import executed_action
 from .joint import G1JointEnv, Observation
-
-if TYPE_CHECKING:
-    from rlinf.data.storage.replay.robot import RobotRecorder
 
 
 def signals(source: str, fields: Mapping[str, np.ndarray]) -> dict[str, float]:
@@ -112,27 +110,30 @@ class G1DashboardWrapper(DashboardWrapper):
         self._probe: Callable[[], None] | None = None
         self._generation = ""
         self._budget: int | None = None
-        self._recorder: "RobotRecorder | None" = None
+        self._recording = False
         self._hold_chunk = False
-
-    def bind_session_recorder(self, recorder: "RobotRecorder") -> None:
-        """Collect policy steps only during authorized physical execution."""
-        self._recorder = recorder
-
-    def begin_sync_chunk(self, size: int) -> None:
-        """Use the same chunk boundary for wrist interpolation and replay."""
-        self._chunk_size = size
-        self._joint.begin_sync_chunk(size)
+        self._phase = "ready"
+        self._pending_command: str | None = None
 
     def _release_episode(self) -> None:
-        if self._recorder is not None:
-            episode = self._recorder.release()
-            if episode is not None and self.dashboard is not None:
-                self.dashboard.update(pending_episode=episode)
+        if self._recording:
+            self._recording = False
+            self.dashboard.update(pending_episode=uuid4().hex)
 
     def bind_session_probe(self, probe: Callable[[], None]) -> None:
         """Require an independent rollout channel check during execution."""
         self._probe = probe
+        if self._joint.manual_labels and self.dashboard is not None:
+            self._enable_execution(self.dashboard)
+
+    def _enable_execution(self, ui: Dashboard) -> None:
+        cfg = self._joint.config
+        if cfg.observe_only or cfg.is_dummy or self._probe is None:
+            return
+        if self._joint.pico is not None and not self._joint.manual_labels:
+            raise ValueError("PICO takeover requires a synchronous --collect session.")
+        self._permit = ui.execution = ExecutionPermit(cfg.command_timeout, self._probe)
+        ui.update(hold_after_initialization=True, return_on_stop=True)
 
     def set_eval_budget_steps(self, budget_steps: int) -> None:
         """Keep the final prediction visible until the operator closes the page."""
@@ -140,12 +141,93 @@ class G1DashboardWrapper(DashboardWrapper):
 
     def reset(self, **kwargs: Any) -> tuple[Observation, dict[str, Any]]:
         """Start each episode in preview with no outstanding execution permission."""
+        if self._joint.manual_labels and self.dashboard is not None:
+            # Auto-reset completes a label without reopening the dashboard or DDS.
+            return self._last_obs, {}
         self._pause_control()
         self._permit = None
         self._steps = self._chunks = 0
         self._discard = False
         obs, info = super().reset(**kwargs)
         return obs, {**info, "eval_until_done": True}
+
+    def _process_commands(self, phase: str) -> None:
+        if not self._joint.manual_labels:
+            super()._process_commands(phase)
+
+    def wait_for_operator(self) -> Literal["control", "policy"] | None:
+        """Reserve a queued command before deciding whether to request inference."""
+        if self._stopped.is_set():
+            return "control"
+        running = self._phase == "running"
+        if self._pending_command is None:
+            self._pending_command = self.dashboard.next_command(
+                timeout=0 if running else 0.25
+            )
+        if self._pending_command is not None:
+            return "control"
+        return "policy" if running else None
+
+    def step(
+        self, action: np.ndarray
+    ) -> tuple[Observation, float, bool, bool, dict[str, Any]]:
+        """Deliver operator labels as terminal steps without recording a hold."""
+        if not self._joint.manual_labels:
+            return super().step(action)
+
+        try:
+            command = self._pending_command or self.dashboard.next_command()
+            self._pending_command = None
+            if command in ("success", "failure"):
+                success = command == "success"
+                return (
+                    self._last_obs,
+                    float(success),
+                    True,
+                    False,
+                    {"success": success, "pre_record": True, "end_action_chunk": True},
+                )
+            if command is not None:
+                self._phase = self._handle_command(command, self._phase)
+            if not self._stopped.is_set():
+                if self._phase != "running":
+                    return (
+                        self._last_obs,
+                        0.0,
+                        False,
+                        False,
+                        {"pre_record": True, "restart_policy": True},
+                    )
+                # A preview produced before Start or an instruction edit is stale.
+                if (
+                    command is not None
+                    or self.dashboard.instruction()[0] != self._instruction_revision
+                ):
+                    self._discard = True
+                result = self._step_episode(action)
+                self._last_obs = result[0]
+                if not self._stopped.is_set():
+                    return result
+                if result[-1].get("fault_truncated"):
+                    result[-1].update(
+                        pre_record=True, record_reset=True, end_action_chunk=True
+                    )
+                    return result
+            return (
+                self._last_obs,
+                0.0,
+                False,
+                True,
+                {
+                    "operator_truncated": True,
+                    "pre_record": True,
+                    "record_reset": True,
+                    "end_action_chunk": True,
+                },
+            )
+        except BaseException:
+            self.close()
+            raise
 
     def _refresh_inputs(self) -> Observation:
         self._next_instruction = self.dashboard.instruction()
@@ -163,16 +245,7 @@ class G1DashboardWrapper(DashboardWrapper):
     def _show_preview(self, ui: Dashboard) -> None:
         cfg = self._joint.config
         self._instruction_revision = 0
-        if not cfg.observe_only and not cfg.is_dummy and self._probe:
-            if self._joint.pico is not None and self._recorder is None:
-                raise ValueError(
-                    "PICO takeover requires a synchronous --collect session."
-                )
-            self._permit = ui.execution = ExecutionPermit(
-                cfg.command_timeout, self._probe
-            )
-        if self._recorder is not None:
-            ui.on_outcome = self._recorder.label
+        self._enable_execution(ui)
         label_dashboard(ui)
         ui.update(
             title="G1 · PICO 接管采集"
@@ -184,8 +257,6 @@ class G1DashboardWrapper(DashboardWrapper):
             prediction_only=True,
             instruction=self._joint.task_description,
             instruction_revision=self._instruction_revision,
-            hold_after_initialization=ui.execution is not None,
-            return_on_stop=ui.execution is not None,
             reusable=True,
             pivot_enabled=cfg.enable_pivot and cfg.action_dim != 14,
             total_steps=self._budget,
@@ -262,7 +333,8 @@ class G1DashboardWrapper(DashboardWrapper):
             label = "回位" if returning else "初始化"
             try:
                 completed = self._initialize_pose(returning)
-            except Exception:
+            except Exception as exc:
+                self._joint.raise_if_disconnected(exc)
                 get_logger().exception("G1 pose motion failed.")
                 self.dashboard.update(
                     phase="completed",
@@ -363,10 +435,18 @@ class G1DashboardWrapper(DashboardWrapper):
         obs = self._refresh_inputs()
         if self._permit:
             self._permit.expect_prediction(self._generation)
-        return obs, 0.0, False, self._stopped.is_set(), {"restart_policy": True}
+        return (
+            obs,
+            0.0,
+            False,
+            self._stopped.is_set(),
+            {"restart_policy": True, "pre_record": True},
+        )
 
     def on_action_chunk_begin(self) -> None:
         """Activate the instruction that produced this chunk, including delayed RTC replies."""
+        if self._pending_command is not None or self._stopped.is_set():
+            return
         self._hold_chunk = self._joint.pico is not None and self._joint.pico.active
         if self._hold_chunk:
             return
@@ -384,31 +464,21 @@ class G1DashboardWrapper(DashboardWrapper):
             if generation != self._generation or self._discard:
                 return self._restart_prediction(generation)
             self._joint.policy_enabled = bool(generation)
-            started = time.monotonic()
             obs, reward, terminated, truncated, info = self.env.step(action)
             info["action_task"] = self._joint.task_description
             if not self._stopped.is_set():
                 self._steps += 1
                 targets, executed = self._joint.last_command
-                if self._recorder is not None:
+                if self._joint.manual_labels:
                     if executed and generation and not self._joint.body.dry_run:
-                        self.dashboard.update(pending_episode=None)
-                        self._recorder.record(
-                            self._last_obs,
-                            obs,
-                            action,
-                            targets,
-                            self._joint.task_description,
-                            self._chunk_size,
-                            (time.monotonic() - started) * 1000,
-                            executed=executed_action(targets, action.size)
-                            if self._recorder.lerobot
-                            else None,
-                            intervention_mask=info.get("intervention_mask"),
-                            hold_chunk=self._hold_chunk,
-                            end_chunk=info.get("restart_policy", False),
-                        )
+                        self._recording = True
+                        if "executed_action" not in info:
+                            info["executed_action"] = executed_action(
+                                targets, action.size
+                            )
+                        info.setdefault("intervention_mask", np.zeros(2, dtype=bool))
                     else:
+                        info["pre_record"] = True
                         self._release_episode()
                 self._publish(
                     targets,

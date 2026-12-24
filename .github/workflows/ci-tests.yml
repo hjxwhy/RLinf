@@ -811,6 +811,8 @@ jobs:
               - 'rlinf/models/embodiment/mlp_policy/**'
               - '.github/workflows/unit-tests.yml'
             unit_accel: &unit_accel
+              - 'examples/embodiment/run_g1_dagger.py'
+              - 'examples/embodiment/config/algorithm/g1_dagger.yaml'
               - 'rlinf/runners/collection_runner.py'
               - 'rlinf/workers/actor/collector_actor_worker.py'
               - 'rlinf/models/embodiment/starvla/**'

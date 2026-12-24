@@ -53,12 +53,6 @@ def get_hold_actions(env: Any, fallback: Any = None) -> np.ndarray:
     return np.asarray(getter(fallback), dtype=np.float32)
 
 
-def hold_chunk_actions(env: Any, num_action_chunks: int) -> np.ndarray:
-    """Expand the environment's hold action across a full chunk."""
-    hold = get_hold_actions(env)
-    return np.repeat(hold[:, None, :], num_action_chunks, axis=1)
-
-
 class SmoothInterveneController:
     """Per-stage state for realworld smooth intervention."""
 

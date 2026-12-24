@@ -1,0 +1,43 @@
+# @package _global_
+runner:
+  task_type: embodied
+  only_eval: false
+  enable_elastic_env: true
+  enable_decoupled_mode: false
+env:
+  # Keep the same dashboard and hardware overrides as the evaluation launcher.
+  train: ${env.eval}
+  eval:
+    auto_reset: true
+    early_stop_on_done: false
+    stop_on_done: false
+    max_episode_steps: null
+    max_steps_per_rollout_epoch: 30
+    manual_labels: true
+    smooth_intervene: false
+    data_collection:
+      enabled: false
+actor:
+  group_name: ActorGroup
+  model: ${rollout.model}
+rollout:
+  collect_prev_infos: false
+  collect_final_values: false
+weight_syncer:
+  type: bucket
+  bucket:
+    bucket_size: 67108864
+    bucket_device: cpu
+    load_instant: false
+algorithm:
+  loss_type: embodied_dagger
+  dagger:
+    only_save_expert: false
+    online_lerobot:
+      enabled: true
+      only_success: false
+      data_path: ${runner.logger.log_path}/online_lerobot
+      finalize_interval: 1
+      rolling_lerobot_window_size: 3000
+      robot_type: UnitreeG1
+      fps: 30

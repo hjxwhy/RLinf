@@ -18,7 +18,7 @@ import pathlib
 import time
 from collections.abc import Callable
 from functools import cache, partial
-from typing import TYPE_CHECKING, Any, Mapping, Optional, OrderedDict, Union
+from typing import Any, Literal, Mapping, Optional, OrderedDict, Union
 
 import gymnasium as gym
 import numpy as np
@@ -32,10 +32,6 @@ from rlinf.envs.real.venv import NoAutoResetSyncVectorEnv
 from rlinf.envs.utils import get_env_attr, to_tensor, valid_action_mask_from_counts
 from rlinf.robotics.discovery import RobotInfo
 from rlinf.scheduler import WorkerInfo
-
-if TYPE_CHECKING:
-    from rlinf.data.storage.replay.robot import RobotRecorder
-
 
 #: One batched observation, by the keys the runner reads: ``states``, the image
 #: keys a config names, and whatever a task adds.
@@ -169,11 +165,6 @@ class RealWorldEnv(gym.Env):
             for env in self.env.envs
         )
 
-    def bind_session_recorder(self, recorder: "RobotRecorder") -> None:
-        """Bind the single local robot to its execution log."""
-        (env,) = self.env.envs
-        env.get_wrapper_attr("bind_session_recorder")(recorder)
-
     def bind_session_probe(self, probe: Callable[[], None]) -> None:
         """Give local operator controls a way to check the rollout connection."""
         for env in self.env.envs:
@@ -182,6 +173,11 @@ class RealWorldEnv(gym.Env):
             except AttributeError:
                 continue
             bind(probe)
+
+    def wait_for_operator(self) -> Literal["control", "policy"] | None:
+        """Return the next chunk's source or None while the operator is idle."""
+        (env,) = self.env.envs
+        return env.get_wrapper_attr("wait_for_operator")()
 
     def set_eval_budget_steps(self, budget_steps: int) -> None:
         """Forward the evaluation step budget to any wrapped env that tracks one."""

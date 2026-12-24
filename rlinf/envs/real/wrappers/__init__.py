@@ -106,6 +106,11 @@ class WrapperStack:
             supported=getattr(self.inner, "TELEOP", ()),
             default=getattr(self.inner, "TELEOP_DEFAULT", NO_DEVICE),
         )
+        # Some robots arbitrate in their own absolute action layout.
+        wrap = getattr(self.inner, "teleop_wrapper", None)
+        if wrap is not None:
+            self.env = wrap(self.env, devices)
+            return
         if not devices or getattr(self.inner.config, "is_dummy", False):
             return
         self.env = TeleopIntervention(

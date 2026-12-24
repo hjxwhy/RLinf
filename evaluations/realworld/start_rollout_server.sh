@@ -12,6 +12,7 @@ Run one G1 evaluation on a GPU head with preconfigured robot nodes.
                      instead of generating the standard layout
   --dataset-dir DIR  Replay this dataset on each robot PC using the dataset YAML
   --observe-only     Lock the G1 dashboard to preview with no command publishers
+  --collect         Save G1 DAgger episodes without training
   --rtc              Enable RTC replanning
   --base-vlm DIR     Local Qwen model directory
   --unnorm-key KEY   StarVLA normalization key (default 410_g1_without_ir_rec)
@@ -34,6 +35,7 @@ key=410_g1_without_ir_rec
 vlm=""
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 config=""
+collect=false
 robots=""
 dataset=""
 start=false
@@ -54,6 +56,7 @@ while (($#)); do
         --robots) robots="${2:?Missing robot count}"; shift 2 ;;
         --config) config="$(realpath -e "${2:?Missing evaluation YAML}")"; shift 2 ;;
         --dataset-dir) dataset="${2:?Missing dataset directory on robot PC}"; shift 2 ;;
+        --collect) collect=true; shift ;;
         --rtc) rtc=true; shift ;;
         --observe-only) observe=true; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -65,7 +68,10 @@ if [[ ! "$head" =~ ^[^:]+:[0-9]+$ || ! -f "$checkpoint" ]]; then
     echo "Expected a Ray head IP:PORT and a local StarVLA checkpoint file." >&2
     exit 2
 fi
-args=(runner.enable_decoupled_mode=true)
+args=()
+if ! "$collect"; then
+    args+=(runner.enable_decoupled_mode=true)
+fi
 preview=()
 if "$observe"; then
     if [[ -n "$dataset" || -n "$config" ]]; then
@@ -101,7 +107,9 @@ else
         args+=("++runner.rtc.min_exec_horizon=10" "++runner.rtc.initial_delay_steps=4"
                "++runner.rtc.stop_on_chunk_exhaustion=true")
     fi
-    args+=("runner.eval_node_ranks=[$ranks]")
+    if ! "$collect"; then
+        args+=("runner.eval_node_ranks=[$ranks]")
+    fi
     if ((robots > 1)); then
         args+=("cluster.num_nodes=$((robots + 1))"
                "cluster.node_groups=[{label:gpu_server,node_ranks:0},{$group}]"
@@ -135,5 +143,11 @@ args+=(
 if [[ -n "$vlm" ]]; then
     args+=("++rollout.model.base_vlm=$(realpath -e "$vlm")")
 fi
-exec python "$repo/evaluations/eval_embodied_agent.py" \
+entry="$repo/evaluations/eval_embodied_agent.py"
+if "$collect"; then
+    entry="$repo/examples/embodiment/run_g1_dagger.py"
+    args+=("+algorithm=g1_dagger" "runner.enable_decoupled_mode=false")
+    args+=("+cluster.component_placement.actor={node_group:node,placement:0}")
+fi
+exec python "$entry" \
     --config-path "$(dirname "$config")" --config-name "$(basename "$config" .yaml)" "${args[@]}" "$@" "${preview[@]}"

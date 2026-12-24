@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Synchronous, per-frame G1 joint control for RLinf evaluation."""
+"""Synchronous, per-frame G1 joint control for policy rollout and teleoperation."""
 
 from __future__ import annotations
 
+import errno
 import os
 import threading
 import time
@@ -30,6 +31,11 @@ import gymnasium as gym
 import numpy as np
 
 from rlinf.envs.real.utils.config import get_hardware_config
+from rlinf.envs.real.wrappers.teleop import (
+    TeleopDevice,
+    TeleopIntervention,
+    TeleopSample,
+)
 from rlinf.robotics import G1Robot, G1RobotConfig, RobotInfo
 from rlinf.robotics.parts.arms.unitree_g1 import (
     CAMERAS,
@@ -43,6 +49,7 @@ from rlinf.utils.logging import get_logger
 from .action_codec import (
     WristTransition,
     decode_action,
+    executed_action,
     hold_action,
     write_wrist_action,
 )
@@ -50,6 +57,19 @@ from .pico import PicoTakeover
 
 Observation = dict[str, dict[str, np.ndarray]]
 CONTROL_HZ = 30
+
+
+def _raise_device_disconnect(fault: Exception) -> None:
+    """Translate device loss into a retryable error without masking control faults."""
+    if isinstance(fault, (ConnectionError, TimeoutError)):
+        raise fault
+    if isinstance(fault, OSError) and fault.errno in (
+        errno.ENODEV,
+        errno.ENETDOWN,
+        errno.ENETUNREACH,
+        errno.EHOSTUNREACH,
+    ):
+        raise ConnectionError(str(fault)) from fault
 
 
 @dataclass
@@ -118,6 +138,8 @@ class G1PolicyEnv(gym.Env):
 class G1JointEnv(G1PolicyEnv):
     """Execute one absolute motion target at a time under manual FSM control."""
 
+    TELEOP = ("pico",)
+
     def __init__(
         self,
         override_cfg: dict[str, Any],
@@ -155,26 +177,24 @@ class G1JointEnv(G1PolicyEnv):
         self.body: G1Connection | None = None
         self._resources = ExitStack()
         self._interactive = cfg.observe_only or local
+        self.manual_labels = False
         self.policy_enabled = not self._interactive
         self.last_command: tuple[dict[str, np.ndarray], bool] | None = None
         self.sync_chunk = False
         self.pico: PicoTakeover | None = None
-        if (
-            self._interactive
-            and not cfg.observe_only
-            and not cfg.is_dummy
-            and (cfg.pico or os.environ.get("RLINF_G1_PICO") == "1")
-        ):
-            self.pico = PicoTakeover()
         self._transition: WristTransition | None = None
         if not cfg.is_dummy:
             self._hardware = get_hardware_config(
                 G1RobotConfig, robot_info, is_dummy=False
             )
             if self._interactive:
-                self._feedback = self._resources.enter_context(
-                    open_g1_feedback(self._hardware, cfg.camera_max_age)
-                )
+                try:
+                    self._feedback = self._resources.enter_context(
+                        open_g1_feedback(self._hardware, cfg.camera_max_age)
+                    )
+                except OSError as exc:
+                    _raise_device_disconnect(exc)
+                    raise
             else:
                 self.connect(dry_run=cfg.dry_run)
 
@@ -197,10 +217,31 @@ class G1JointEnv(G1PolicyEnv):
         self._robot = robot
         self.body = robot.child("body", G1Connection)
 
+    def teleop_wrapper(self, env: gym.Env, devices: list[Any]) -> gym.Env:
+        """Use the local G1 bridge for training and dashboard sessions."""
+        dashboard_pico = self._interactive and (
+            self.config.pico or os.environ.get("RLINF_G1_PICO") == "1"
+        )
+        if (
+            self.config.is_dummy
+            or self.config.observe_only
+            or not (devices or dashboard_pico)
+        ):
+            return env
+        if devices and devices not in (["pico"], [{"pico": {}}]):
+            raise ValueError(
+                f"Expected one G1 pico device without options, got {devices}."
+            )
+        self.pico = PicoTakeover()
+        return _G1PicoIntervention(env, _G1PicoDevice())
+
     def episode_wrappers(
         self, cfg: Mapping[str, Any]
     ) -> tuple[Callable[[gym.Env], gym.Env], ...]:
-        """Attach operator controls only for interactive evaluation."""
+        """Require local execution approval for manually labeled episodes."""
+        self.manual_labels = bool(cfg.get("manual_labels", False))
+        if self.manual_labels and not self._interactive:
+            raise ValueError("G1 manual labels require the robot-local dashboard.")
         if not self._interactive:
             return ()
         from .dashboard import G1DashboardWrapper
@@ -272,8 +313,9 @@ class G1JointEnv(G1PolicyEnv):
                     self._confirm()
                 self.body.reset()
             return self.refresh(), {}
-        except Exception:
+        except Exception as exc:
             self.request_stop()
+            self.raise_if_disconnected(exc)
             raise
 
     def get_measured_action(self, fallback: np.ndarray | None = None) -> np.ndarray:
@@ -313,9 +355,22 @@ class G1JointEnv(G1PolicyEnv):
         if self._stopped.is_set():
             return None
         self._finish_tick()
-        if self._interactive or self.sync_chunk:
+        if self._interactive or self.sync_chunk or self.pico is not None:
             self.last_command = (solved or targets, bool(solved))
         return self.refresh(restart_clock=False)
+
+    def prepare_targets(self, action: np.ndarray) -> dict[str, np.ndarray]:
+        """Pace and smooth the policy before an operator can override either wrist."""
+        # At lower rates, take feedback at most one 30 Hz tick before publication.
+        lead = self._next_tick - time.monotonic() - 1 / CONTROL_HZ
+        if lead > 0:
+            self._stopped.wait(lead)
+        targets = decode_action(
+            action, self.config.action_dim, self.config.enable_pivot
+        )
+        if self._transition is not None:
+            self._transition.apply(targets)
+        return targets
 
     def step(
         self, action: np.ndarray
@@ -323,35 +378,24 @@ class G1JointEnv(G1PolicyEnv):
         """Latch faults through the rest of the chunk and return the last good frame."""
         if self._last_obs is None:
             raise gym.error.ResetNeeded("Reset G1 before stepping.")
-        # At lower rates, take feedback at most one 30 Hz tick before publication.
-        lead = self._next_tick - time.monotonic() - 1 / CONTROL_HZ
-        if lead > 0:
-            self._stopped.wait(lead)
-        intervention = None
         if not self._stopped.is_set():
             try:
-                targets = decode_action(
-                    action, self.config.action_dim, self.config.enable_pivot
-                )
-                if self._transition is not None:
-                    self._transition.apply(targets)
-                if self.pico is not None and self.policy_enabled:
-                    intervention = self.pico.apply(targets, self.get_measured_action())
+                if self.pico is None or not self.policy_enabled:
+                    targets = self.prepare_targets(action)
+                else:
+                    # Teleop has already smoothed the policy before arbitration.
+                    targets = decode_action(
+                        action, self.config.action_dim, self.config.enable_pivot
+                    )
                 self.apply_target(targets)
             except Exception as exc:
                 return self.step_result(fault=exc)
-        result = self.step_result()
-        if intervention is not None:
-            mask, released = intervention
-            info = result[-1]
-            info["intervention_mask"] = mask
-            if mask.any() and not info["fault_truncated"]:
-                corrected = action.copy()
-                write_wrist_action(corrected, targets)
-                info["intervene_action"] = corrected
-            if released:
-                info["restart_policy"] = True
-        return result
+        return self.step_result()
+
+    def raise_if_disconnected(self, fault: Exception) -> None:
+        """Propagate lost devices to elastic collection while keeping safety faults latched."""
+        if self.manual_labels:
+            _raise_device_disconnect(fault)
 
     def step_result(
         self, *, fault: Exception | None = None
@@ -361,6 +405,7 @@ class G1JointEnv(G1PolicyEnv):
             self._fault = str(fault)
             self.request_stop()
             get_logger().error("G1 episode interrupted with %s", fault)
+            self.raise_if_disconnected(fault)
         stopped = self._stopped.is_set()
         info = {"fault_truncated": stopped}
         if self._fault is not None:
@@ -381,3 +426,59 @@ class G1JointEnv(G1PolicyEnv):
         self._resources.close()
         if self._robot is not None:
             self._robot.disconnect()
+
+
+class _G1PicoDevice(TeleopDevice):
+    """Express the two independent grip states in the G1 policy layout."""
+
+    timeout = 0.0
+
+    def read(self, env: gym.Env, policy_action: np.ndarray) -> TeleopSample:
+        joint = env.unwrapped
+        if not joint.policy_enabled or joint._stopped.is_set():
+            return TeleopSample(None, False)
+        targets = joint.prepare_targets(policy_action)
+        if joint._stopped.is_set():
+            return TeleopSample(None, False)
+        mask, released = joint.pico.apply(targets, joint.get_measured_action())
+        action = policy_action.copy()
+        write_wrist_action(action, targets)
+        info = {"intervention_mask": mask}
+        if released:
+            info["restart_policy"] = True
+        return TeleopSample(
+            action, bool(mask.any()), apply_when_inactive=True, info=info
+        )
+
+    def get_hold_action(
+        self, env: gym.Env, fallback_action: np.ndarray | None = None
+    ) -> np.ndarray:
+        return env.unwrapped.get_hold_action(fallback_action)
+
+
+class _G1PicoIntervention(TeleopIntervention):
+    """Latch bridge faults and label successful steps with the solved command."""
+
+    def step(
+        self, action: np.ndarray
+    ) -> tuple[Observation, float, bool, bool, dict[str, Any]]:
+        joint = self.unwrapped
+        try:
+            result = super().step(action)
+            info = result[-1]
+            if not info["fault_truncated"] and joint.policy_enabled:
+                targets, solved = joint.last_command
+                if solved:
+                    command = executed_action(targets, action.size)
+                    info["executed_action"] = command
+                    if "intervene_action" in info:
+                        info["intervene_action"] = command
+                    return result
+            result = joint.step_result()
+        except gym.error.ResetNeeded:
+            raise
+        except Exception as exc:
+            result = joint.step_result(fault=exc)
+        # A preview or cancelled tick has no executed action to train on.
+        result[-1]["pre_record"] = True
+        return result

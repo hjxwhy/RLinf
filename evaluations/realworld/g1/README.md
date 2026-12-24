@@ -45,7 +45,7 @@ bash evaluations/realworld/g1/gpu.sh --robots 2 --rtc --observe-only
 
 With `--rtc` or a single session, the server handles each request immediately. During synchronous evaluation and collection with two robots, it waits up to 3 ms after the first request and runs both together as soon as the second arrives.
 
-During evaluation and collection, each robot sends losslessly compressed camera images and logs round-trip, queue and inference times. Synchronous runs also report backbone and action head times. The transport estimate includes serialization and reply handling.
+Both modes compress camera images losslessly. Evaluation logs round-trip, queue and inference times. Synchronous evaluation also reports backbone and action head times.
 
 The GPU launcher assigns DDS interfaces by rank. It uses `G1_DDS_INTERFACE` for robot-1 and `G1_ROBOT_2_DDS_INTERFACE` (default `enx9c69d38a75a7`) for robot-2. Each PC reaches its own camera at `192.168.123.164:5555` over a separate wired network. Omitting `--robots` selects robot-1 alone.
 
@@ -57,13 +57,13 @@ After both robots join Ray, run this command in terminal B. For robot-1 alone, o
 bash evaluations/realworld/g1/gpu.sh --robots 2 --collect
 ```
 
-Collection uses synchronous chunks. Leave out `--rtc`. Add `--observe-only` to check connectivity without sending commands or recording actions.
+Install LeRobot on the GPU host. Both `--collect` and its alias `--lerobot` run inference and send DAgger episodes to a collection actor. It saves the data without loading a training model or updating weights. Collection uses synchronous chunks and does not support `--rtc`. To check connectivity, run `--observe-only` on its own.
 
-Use the dashboard controls below to authorize execution. Release control or pause, then choose **成功** or **失败** before starting another execution or closing the dashboard. Label each episode once. Success gives a final reward of 1 and failure gives 0. Unlabeled episodes end as truncated. Collection keeps the policy fixed.
+Authorize execution on each dashboard. Pause or release control, then choose **成功** or **失败** before enabling execution again. The actor saves only labeled executions. Preview, initialization and return motions are excluded.
 
-The server writes to `logs/<run>/episodes/<session>/<episode>/`. Each NPZ file contains the prediction, published command fields, feedback before and after each step, execution timing and camera views at both ends of the chunk. A feedback read confirms that the controller returned data after publication. It cannot establish that the robot reached the target. The server skips previews, initialization and return motions. If a worker disappears, only chunks received by the head survive.
+If a robot disconnects, the other can continue collecting. Rejoin Ray with the same node rank, reopen the dashboard and authorize execution again. Recovery drops the disconnected robot’s unfinished episode. Use **退出客户端** on each connected robot to finish. A disconnected worker can still be waiting to rejoin.
 
-Read a finalized episode with `RobotReplay.read(path)` from `rlinf.data.storage.replay.robot`. Pass the directory containing `outcome.json`. The iterator returns variable-length chunks with per-step rewards and termination and truncation flags. The parent directory's `session.json` records the robot node rank and checkpoint path.
+The actor writes one shard per labeled episode under `logs/<run>/online_lerobot/rank_0/id_<n>/` by default. The directory rank identifies the collection actor. Each frame records the source worker in `env_rank`. Parquet files contain all three camera views. The final frame has `done` set and `is_success` records the episode label. Use `RobotReplay.read(path)` for older NPZ archives.
 
 ### Collect DAgger episodes with PICO
 
@@ -81,7 +81,7 @@ bash evaluations/realworld/g1/gpu.sh --pico
 
 `--pico` includes `--collect` and requires synchronous execution feedback. Omit `--rtc` and `--observe-only`. Connect the headset to the bridge, enter VR and release both grips before using the dashboard below. Each grip takes over its arm independently. The trigger controls the gripper. Releasing both grips requests a new prediction from fresh observations.
 
-The GPU server keeps the NPZ files and writes one LeRobot shard per episode under `logs/<run>/online_lerobot/rank_0/id_<n>/`. Each executed step includes three pre-action views, state, the 40-dimensional command, `intervene_flag` and a left/right `intervention_mask`. Even brief corrections are recorded. Labeled episodes have `done` on the last frame. Unlabeled episodes keep `done` false throughout and `success` null in `outcome.json`. Its `lerobot` field gives the shard path relative to the run directory. Collection runs without training.
+Each executed step includes three pre-action views, state, the 40-dimensional command sent to the robot, `intervene_flag` and a left/right `intervention_mask`. Brief corrections and holds that span chunks are preserved. Use `--robots 2 --pico` to collect from two robots.
 
 ## Use the dashboard on each robot
 
@@ -94,13 +94,13 @@ Open the [dashboard](http://127.0.0.1:8765) on each robot PC once the evaluation
 
 ## Configure transport for RL training
 
-To train a Hugging Face policy, append `+transport=realworld` to your [synchronous](../../../examples/embodiment/run_realworld.sh) or [asynchronous](../../../examples/embodiment/run_realworld_async.sh) training command. The G1 Qwen MMDiT policy supports inference only.
+To train a Hugging Face policy, append `+transport=realworld` to your [synchronous](../../../examples/embodiment/run_realworld.sh) or [asynchronous](../../../examples/embodiment/run_realworld_async.sh) training command.
 
 Install `zstandard` on the rollout and robot machines. Use one pipeline stage and at least as many environment workers as rollout workers.
 
 For a new cluster, use `bash ray_utils/realworld/start_head.sh` in place of `ray start --head` with your usual Ray arguments to raise the inline RPC limits. The [transport profile](../../../examples/embodiment/config/transport/realworld.yaml) cannot change these limits on a running head.
 
-Training groups compatible requests for up to 3 ms after the first arrives. Set `rollout.batch_window_ms=0` to serve each immediately. Keep all workers connected. Each training step requires data from every environment worker.
+Training groups compatible requests for up to 3 ms after the first arrives. Set `rollout.batch_window_ms=0` to serve each immediately. The default step-counted transport waits for all workers. G1 collection and online fine-tuning use independent elastic requests instead.
 
 ## Use another machine or environment
 

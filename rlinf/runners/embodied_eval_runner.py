@@ -16,17 +16,9 @@ import signal
 import sys
 import time
 import typing
-from concurrent.futures import Future
-from pathlib import Path
 from queue import SimpleQueue
 
 from rlinf.config import use_eval_sessions
-from rlinf.data.storage.replay.robot import (
-    LeRobotExport,
-    RobotReplay,
-    SessionBoundary,
-    receive_episodes,
-)
 from rlinf.scheduler import (
     Channel,
     Cluster,
@@ -185,23 +177,8 @@ class EmbodiedEvalRunner:
             seen[rank] = node.ray_id
             self.add_eval_workers(placement)
 
-    def _evaluate_sessions(self) -> dict[str, float]:
-        """Run a finite evaluation, optionally recording executed robot episodes."""
-        if not self.cfg.runner.get("collect_robot_episodes", False):
-            return self._run_sessions()
-        replay = RobotReplay(
-            Path(self.cfg.runner.logger.log_path) / "episodes",
-            self.cfg.rollout.model.model_path,
-            export=LeRobotExport.from_eval(self.cfg.env.eval),
-        )
-        self.logger.info(f"Saving robot episodes in {replay.root}.")
-        channel = Channel.create("RobotEpisodes", node_rank=0, maxsize=32)
-        with receive_episodes(channel, replay) as receiver:
-            return self._run_sessions(channel, receiver)
-
-    def _run_sessions(
-        self, episodes: Channel | None = None, receiver: Future | None = None
-    ) -> dict[str, float]:
+    def _run_sessions(self) -> dict[str, float]:
+        """Serve each robot independently, including robots joining mid-run."""
         jobs = {}
         started = {}
         seen_nodes = {}
@@ -216,11 +193,6 @@ class EmbodiedEvalRunner:
         ).wait()
         try:
             while True:
-                if receiver is not None and receiver.done():
-                    receiver.result()
-                    raise RuntimeError(
-                        "Robot replay receiver stopped during collection."
-                    )
                 for rank, (handle, target, key) in list(jobs.items()):
                     if not handle.done():
                         continue
@@ -235,9 +207,6 @@ class EmbodiedEvalRunner:
                     else:
                         results.append(result)
                         self.logger.info(f"Env {rank} completed evaluation.")
-
-                    if episodes is not None:
-                        episodes.put_nowait(SessionBoundary(key))
 
                 while not self._joins.empty():
                     try:
@@ -257,12 +226,11 @@ class EmbodiedEvalRunner:
                     key = f"eval:{rank}:{info.unique_id}"
                     target = rollout_ranks[rank % len(rollout_ranks)]
                     self.rollout.execute_on(target).open_eval_session(rank, key).wait()
-                    if episodes is not None:
-                        episodes.put_nowait(
-                            SessionBoundary(key, info.cluster_node_rank)
-                        )
                     handle = self.env.execute_on(rank).evaluate_session(
-                        self.env_channel, self.rollout_channel, key, target
+                        self.env_channel,
+                        self.rollout_channel,
+                        key,
+                        target,
                     )
                     jobs[rank] = handle, target, key
                     started[rank] = worker, info.cluster_node_rank
@@ -281,10 +249,6 @@ class EmbodiedEvalRunner:
             try:
                 if jobs:
                     self.env.close_eval_envs().wait()
-                    if receiver is not None and not receiver.done():
-                        # Each env drains its upload thread after closing its dashboard.
-                        for handle, _, _ in jobs.values():
-                            handle.wait()
             finally:
                 self.rollout.stop_evaluate_service().wait()
                 for _, _, key in jobs.values():
@@ -295,7 +259,7 @@ class EmbodiedEvalRunner:
 
     def evaluate(self):
         if use_eval_sessions(self.cfg):
-            return self._evaluate_sessions()
+            return self._run_sessions()
         if self.session_server is None:
             # Channel direction convention (names follow the receiver, not the sender):
             #   rollout_channel: env -> rollout  (env sends obs/RTC requests, rollout receives)

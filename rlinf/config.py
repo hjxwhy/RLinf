@@ -2743,23 +2743,6 @@ def validate_embodied_cfg(cfg):
         eval_envs_per_stage = validate_eval_env_cfg(
             cfg, env_world_size, stage_num, model_cfg.num_action_chunks
         )
-        if cfg.runner.get("collect_robot_episodes", False):
-            ranks = cfg.runner.get("eval_node_ranks", [])
-            if (
-                not ranks
-                or len(set(ranks)) != len(ranks)
-                or any(
-                    type(rank) is not int or not 0 <= rank < cfg.cluster.num_nodes
-                    for rank in ranks
-                )
-            ):
-                raise ValueError(
-                    f"Expected unique configured robot node ranks, got {ranks}."
-                )
-            if cfg.runner.get("rtc", {}).get("enabled", False):
-                raise ValueError(
-                    "Robot episode collection requires synchronous robot sessions."
-                )
         if cfg.runner.get("eval_node_ranks"):
             if not use_eval_sessions(cfg):
                 raise ValueError(

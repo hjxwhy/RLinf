@@ -45,7 +45,7 @@ bash evaluations/realworld/g1/gpu.sh --robots 2 --rtc --observe-only
 
 启用 `--rtc` 或只有一个会话时，服务器收到请求就立即推理。双机同步评测或采集时，服务器收到第一个请求后最多等 3 毫秒。第二个请求一到，就合批推理。
 
-评测和采集时，每台机器人都会对相机图像做无损压缩，并记录往返、排队和推理耗时。同步模式还会分别记录主干网络和动作头耗时。估算的传输耗时包含序列化和回包处理时间。
+评测和采集都会对相机图像做无损压缩。评测会记录往返、排队和推理耗时。同步评测还会分别记录主干网络和动作头的耗时。
 
 GPU 端按节点编号分配 DDS 网卡。robot-1 使用 `G1_DDS_INTERFACE`，robot-2 使用 `G1_ROBOT_2_DDS_INTERFACE`（默认 `enx9c69d38a75a7`）。两台机器通过各自的有线网络访问同一地址 `192.168.123.164:5555` 的本地相机。省略 `--robots` 时仅使用 robot-1。
 
@@ -57,13 +57,13 @@ GPU 端按节点编号分配 DDS 网卡。robot-1 使用 `G1_DDS_INTERFACE`，ro
 bash evaluations/realworld/g1/gpu.sh --robots 2 --collect
 ```
 
-采集采用同步动作块。请勿同时使用 `--rtc`。只需检查连接时，加上 `--observe-only`，机器人不会下发或记录动作。
+在 GPU 端安装 LeRobot。用 `--collect` 或等价的 `--lerobot` 启动推理和采集。采集 Actor 只接收和保存 DAgger 轨迹，不加载训练模型，也不更新权重。采集使用同步动作块，不支持 `--rtc`。只检查连接时单独使用 `--observe-only`。
 
-按下文说明在控制台授权真机下发。关闭下发或暂停后，点击“成功”或“失败”，再开始下一次执行或退出客户端。每段执行只能标注一次。最后一步的奖励按标注结果计算，成功为 1，失败为 0。未标注的片段按截断处理。采集期间模型权重保持不变。
+在每台机器人的控制台授权真机下发。暂停或停止下发后，先点击“成功”或“失败”，再授权下一次下发。采集 Actor 只保存已标注的执行记录，预览、初始化和回位动作不计入。
 
-服务器把数据写入 `logs/<run>/episodes/<session>/<episode>/`。每个 NPZ 文件保存模型预测、实际下发的指令、每步前后的状态反馈、执行耗时和动作块首尾的相机图像。下发后读到反馈只能说明控制器返回了数据，不能据此判断机器人是否到位。预览、初始化和回位动作都不计入。worker 突然离线时，服务器只能保留已收到的动作块。
+一台机器人掉线，另一台仍可继续采集。掉线的机器人用原节点编号重新加入 Ray 后，需要重新打开控制台并授权下发。恢复时会丢弃这台机器人未完成的轨迹。结束采集时，在每台机器人上点击“退出客户端”。掉线的 worker 可能仍在等待重连。
 
-数据目录中出现 `outcome.json` 后，从 `rlinf.data.storage.replay.robot` 导入 `RobotReplay`，将该目录传给 `RobotReplay.read(path)`。迭代器按实际执行长度返回动作块，每步都带有奖励、终止和截断标记。上一级目录的 `session.json` 记录机器人节点编号和 checkpoint 路径。
+每段已标注的轨迹默认写入 `logs/<run>/online_lerobot/rank_0/id_<n>/`，其中 `rank_0` 是采集 Actor 的编号。每帧的 `env_rank` 标明来源 EnvWorker。三路图像保存在 Parquet 中。末帧的 `done` 为真，`is_success` 保存整段的标注。旧版 NPZ 仍可用 `RobotReplay.read(path)` 读取。
 
 ### 用 PICO 接管并保存 DAgger 数据
 
@@ -81,7 +81,7 @@ bash evaluations/realworld/g1/gpu.sh --pico
 
 `--pico` 已包含 `--collect`，不支持 `--rtc` 或 `--observe-only`。头显连接桥接服务并进入 VR 后，先松开两侧握把，再按下文操作控制台。左右握把独立接管对应手臂，扳机控制夹爪。两侧都松开时，模型根据最新观测重新推理。
 
-GPU 端保留 NPZ，并按每段一个分片写入 `logs/<run>/online_lerobot/rank_0/id_<n>/`。每个执行帧包含动作前的三路图像和状态、40 维指令、`intervene_flag` 和按左右手排列的 `intervention_mask`。短暂纠正也会保存。标注后末帧的 `done` 为真，未标注退出时整段的 `done` 为假，`outcome.json` 中的 `success` 为 `null`。`outcome.json` 的 `lerobot` 字段给出相对本次运行目录的分片路径。采集不会启动训练。
+每个执行帧包含动作前的三路图像、状态、实际下发的 40 维指令、`intervene_flag` 和按左右手排列的 `intervention_mask`。短暂纠正和跨动作块接管都会保留。两台机器人同时采集时使用 `--robots 2 --pico`。
 
 ## 在机器人上操作
 
@@ -94,13 +94,13 @@ GPU 端保留 NPZ，并按每段一个分片写入 `logs/<run>/online_lerobot/ra
 
 ## 配置强化学习训练的数据传输
 
-训练 Hugging Face 策略时，在原有的[同步训练](../../../examples/embodiment/run_realworld.sh)或[异步训练](../../../examples/embodiment/run_realworld_async.sh)命令末尾加上 `+transport=realworld`。G1 的 Qwen MMDiT 策略仅支持推理。
+训练 Hugging Face 策略时，在原有的[同步训练](../../../examples/embodiment/run_realworld.sh)或[异步训练](../../../examples/embodiment/run_realworld_async.sh)命令末尾加上 `+transport=realworld`。
 
 在推理服务器和机器人上安装 `zstandard`。流水线设为一个阶段，环境 worker 数应大于或等于 rollout worker 数。
 
 新建集群时，用 `bash ray_utils/realworld/start_head.sh` 替换 `ray start --head`，保留原有 Ray 参数，即可提高单次 RPC 能直接携带的数据量。头节点启动后，修改[传输配置](../../../examples/embodiment/config/transport/realworld.yaml)无法调整这一上限。
 
-收到第一个请求后，rollout 最多再等 3 毫秒，将兼容的请求合成一批。设置 `rollout.batch_window_ms=0` 可逐个处理请求。每个训练步都要收齐所有环境 worker 的数据，训练期间请保持所有 worker 在线。
+收到第一个请求后，rollout 最多再等 3 毫秒，将兼容的请求合成一批。设置 `rollout.batch_window_ms=0` 可逐个处理请求。默认配置下，每个训练步都要收齐所有环境 worker 的数据。G1 采集和在线微调使用弹性模式，各台机器人独立请求推理。
 
 ## 更换机器或运行环境
 

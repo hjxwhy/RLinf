@@ -85,7 +85,6 @@ class Dashboard:
         }
         self._export = export
         self.execution: ExecutionPermit | None = None
-        self.on_outcome: Callable[[str, bool], None] | None = None
         self._interrupt = False
         self.telemetry = Telemetry()
         self._server = ThreadingHTTPServer(("127.0.0.1", port), self._handler())
@@ -144,7 +143,10 @@ class Dashboard:
             "can_initialize": idle
             and mode == "preview"
             and bool(state.get("hold_after_initialization")),
-            "can_enable": running and preview and fresh,
+            "can_enable": running
+            and preview
+            and fresh
+            and not state.get("pending_episode"),
             "can_return": running
             and mode == "active"
             and bool(state.get("return_on_stop")),
@@ -206,10 +208,9 @@ class Dashboard:
                     not episode
                     or data.get("episode") != episode
                     or command not in ("success", "failure")
-                    or self.on_outcome is None
                 ):
                     return None
-                self.on_outcome(episode, command == "success")
+                self._commands.put(command)
                 self._status["pending_episode"] = None
                 return {"message": "已提交任务结果"}
             controls = self._controls()
