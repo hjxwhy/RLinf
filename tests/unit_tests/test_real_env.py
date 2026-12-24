@@ -9122,6 +9122,9 @@ def test_g1_two_machine_launchers(tmp_path, monkeypatch):
             ["bash", launchers / script, *args], cwd=tmp_path, env=env, text=True
         ).splitlines()
 
+    train = launch("gpu.sh", "--train-expo2-ft", "data.offline=demo")
+    assert "examples/embodiment/train_expo2_ft.py" in train
+    assert "data.offline=demo" in train and f"model.model_path={checkpoint}" in train
     head = launch("gpu.sh", "--head-only")
     assert (
         '--system-config={"max_direct_call_object_size":1572864,"task_rpc_inlined_bytes_limit":2097152}'
@@ -9207,6 +9210,13 @@ def test_g1_two_machine_launchers(tmp_path, monkeypatch):
     assert lerobot.env.train.teleop == "none"
     assert lerobot.env.train.override_cfg.dry_run
     assert lerobot.env.train.total_num_envs == 2
+    for flag in ("--expo2-ft", "--follow-expo2-ft"):
+        ft = evaluation(flag, str(checkpoint), "--observe-only")
+        assert ft.rollout.model.expo2_ft_checkpoint == str(checkpoint)
+        assert ft.rollout.model.expo2_ft_follow == (flag == "--follow-expo2-ft")
+        assert ft.env.eval.override_cfg.observe_only
+        with pytest.raises(subprocess.CalledProcessError):
+            launch("gpu.sh", flag, str(checkpoint), "--rtc")
     with pytest.raises(subprocess.CalledProcessError):
         launch("gpu.sh", "--lerobot", "--rtc")
     env["G1_PICO_PYTHON"] = str(python)

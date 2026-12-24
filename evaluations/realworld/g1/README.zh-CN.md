@@ -92,6 +92,32 @@ bash evaluations/realworld/g1/gpu.sh --pico
 - “停止下发并回位”会让双臂回位并保持，夹爪张开，预测继续。“停止推理并回位”还会停止预测。两个按钮都会触发运动。即使两台机器人都停止推理，worker 也会继续运行，模型仍在显存中。
 - “退出客户端”结束当前机器人的会话。最后一个会话退出后，本次评测或采集随之结束。只要 Ray 节点仍在线，下一次从第 3 步开始。
 
+## 用 EXPO²-FT 微调 StarVLA
+
+G1 版本结合了 [EXPO² 的动作选择方法](https://arxiv.org/pdf/2612.09497#page=6)和 [EXPO-FT 的视觉回放训练方法](https://github.com/pd-perry/expo-ft)。三组网络各有一个 ResNetV2、一个单步动作编辑器和十个 critic。每组 critic 用头部和双腕图像训练本组的编码器。每组先提名一个动作块，再由三组共同评分。编辑器只调整双腕位姿和夹爪。
+
+### 用归档数据离线训练
+
+用 `--lerobot` 或 `--pico` 采集并标注轨迹后，把 `data.offline` 指向该次运行的 `online_lerobot` 目录。将下方的 `<run>` 换成实际目录名。单卡训练不需要启动 Ray 或连接机器人。
+
+```bash
+bash evaluations/realworld/g1/gpu.sh --train-expo2-ft \
+    data.offline=logs/<run>/online_lerobot runner.max_steps=10
+```
+
+训练从实际下发的指令中抽取连续 30 步的完整窗口，跳过未标注的轨迹和未写完的分片。成功和失败轨迹都参与 critic 和编辑器训练。MMDiT 解码器默认学习成功轨迹的所有窗口，包括模型自主执行的动作。没有成功样本时，跳过这项更新。Qwen 始终冻结。候选数、批大小和可选的 DiT 微调层数见[训练配置](../../../examples/embodiment/config/ft/expo2_ft.yaml)。
+
+训练和推理使用相同的基础权重和 `G1_UNNORM_KEY`。续训时追加 `runner.resume=true runner.max_steps=20`，累计训练到第 20 步。
+
+两台机器人加入 Ray 后，先预览新权重的预测结果，禁用指令下发。
+
+```bash
+bash evaluations/realworld/g1/gpu.sh --robots 2 --observe-only \
+    --expo2-ft outputs/expo2_ft/latest.pt
+```
+
+独立评测时如需在两次推理之间加载新权重，将 `--expo2-ft` 换成 `--follow-expo2-ft`，并确保训练和推理进程能访问同一文件。权重可能在一条轨迹中途切换，加载时会增加延迟。请先在预览模式下检查端到端耗时。EXPO²-FT 只支持同步动作块，不能与 `--rtc` 同用。
+
 ## 配置强化学习训练的数据传输
 
 训练 Hugging Face 策略时，在原有的[同步训练](../../../examples/embodiment/run_realworld.sh)或[异步训练](../../../examples/embodiment/run_realworld_async.sh)命令末尾加上 `+transport=realworld`。

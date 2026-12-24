@@ -18,7 +18,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Inference layers adapted from StarVLA MMDiT_ActionHeader.py and action_encoder.py."""
+"""Flow matching for the StarVLA MMDiT action head."""
 
 import torch
 import torch.nn.functional as F
@@ -253,6 +253,75 @@ class MMDiTFlowmatchingActionHead(nn.Module):
             for step in range(self.num_inference_timesteps + int(rtc))
         ]
 
+    def _velocity(
+        self,
+        actions,
+        mask,
+        times,
+        body,
+        text,
+        encoder_attention_mask,
+        modulation=None,
+        text_lengths=None,
+    ):
+        hidden = self.action_encoder(torch.cat([actions, mask], dim=-1), times)
+        hidden = self._add_action_pos_embed(hidden, actions.device)
+        hidden = self._add_embodiment_embed(hidden, body)
+        output = self.model(
+            hidden_states=hidden,
+            projected_text=text,
+            modulation=modulation,
+            text_lengths=text_lengths,
+            encoder_attention_mask=encoder_attention_mask,
+            timestep=times,
+        )
+        output = self._add_embodiment_embed_dec(output, body)
+        return self.action_decoder(output)
+
+    def flow_loss(
+        self,
+        features: torch.Tensor,
+        attention: torch.Tensor,
+        body: torch.Tensor,
+        actions: torch.Tensor,
+        action_mask: torch.Tensor,
+        supervision: torch.Tensor,
+    ) -> torch.Tensor:
+        """Train on normalized replay chunks using StarVLA's noise-to-data path.
+
+        The embodiment mask conditions the network. Supervision independently
+        excludes dimensions without an expert target and committed RTC steps.
+        """
+        cfg = self.config
+        batch, horizon, _ = actions.shape
+        noise = torch.randn_like(actions)
+        beta = torch.distributions.Beta(
+            cfg.get("noise_beta_alpha", 1.5), cfg.get("noise_beta_beta", 1.0)
+        )
+        noise_s = cfg.get("noise_s", 0.999)
+        t = noise_s * (1 - beta.sample((batch,)).to(actions.device).clamp(max=noise_s))
+        mask = action_mask[:, None].expand_as(actions)
+        weights = supervision & mask
+        if self.rtc:
+            delays = torch.arange(min(self.max_delay, horizon), device=actions.device)
+            delay_alpha = cfg.get("delay_alpha", 1.0)
+            probs = torch.softmax(-delay_alpha * delays.float(), dim=0)
+            delay = torch.multinomial(probs, batch, replacement=True)
+            prefix = torch.arange(horizon, device=actions.device) < delay[:, None]
+            weights = weights & ~prefix[..., None]
+            t = torch.where(prefix, 1.0, t[:, None])
+        noisy = torch.lerp(noise, actions, t.reshape(batch, -1, 1)) * mask
+        velocity = self._velocity(
+            noisy,
+            mask.float(),
+            (t * self.num_timestep_buckets).long(),
+            body,
+            self.model.project_text(features),
+            attention,
+        )
+        error = (velocity.float() - (actions - noise)).square()
+        return (error * weights).sum() / weights.sum().clamp_min(1)
+
     def sample(
         self,
         features: torch.Tensor,
@@ -294,19 +363,16 @@ class MMDiTFlowmatchingActionHead(nn.Module):
                         torch.where(committed[:, None], clean_action, modulation[0]),
                         torch.where(committed[-1], clean_text, modulation[1]),
                     )
-            hidden = self.action_encoder(torch.cat([actions, mask], dim=-1), times)
-            hidden = self._add_action_pos_embed(hidden, device)
-            hidden = self._add_embodiment_embed(hidden, body)
-            output = self.model(
-                hidden_states=hidden,
-                projected_text=text,
-                modulation=modulation,
-                text_lengths=text_lengths,
-                encoder_attention_mask=encoder_attention_mask,
-                timestep=times,
+            velocity = self._velocity(
+                actions,
+                mask,
+                times,
+                body,
+                text,
+                encoder_attention_mask,
+                modulation,
+                text_lengths,
             )
-            output = self._add_embodiment_embed_dec(output, body)
-            velocity = self.action_decoder(output)
             updated = (actions + (1.0 / steps) * velocity) * mask
             actions = (
                 updated

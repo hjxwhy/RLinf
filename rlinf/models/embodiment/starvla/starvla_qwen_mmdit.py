@@ -20,6 +20,7 @@ import json
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -105,7 +106,8 @@ class QwenMMDiTPolicy(torch.nn.Module, BasePolicy):
             raise ValueError(
                 f"Expected unnorm_key in {list(stats)}, got {cfg.unnorm_key!r}."
             )
-        norm = stats[cfg.unnorm_key]
+        self.unnorm_key = cfg.unnorm_key
+        norm = stats[self.unnorm_key]
         self.state_offset = np.asarray(norm["state"]["offset"], dtype=np.float32)
         self.state_scale = np.asarray(norm["state"]["scale"], dtype=np.float32)
         self.action_offset = np.asarray(norm["action"]["offset"], dtype=np.float32)
@@ -114,8 +116,8 @@ class QwenMMDiTPolicy(torch.nn.Module, BasePolicy):
         self.action_mask = wbc.build_unitree_fullbody_action_mask()
 
     def default_forward(self, **kwargs: Any) -> None:
-        """The WBC policy supports inference only."""
-        raise NotImplementedError("QwenMMDiTPolicy supports evaluation only.")
+        """EXPO²-FT trains the flow head directly from replay."""
+        raise NotImplementedError("Use Expo2Learner for QwenMMDiT fine-tuning.")
 
     def _build_examples(
         self, env_obs: dict[str, Any]
@@ -170,6 +172,32 @@ class QwenMMDiTPolicy(torch.nn.Module, BasePolicy):
             )
 
         return examples, anchors
+
+    def prepare_replay(
+        self, frames: list[dict[str, Any]], actions: np.ndarray | None = None
+    ) -> tuple[list[dict], torch.Tensor | None]:
+        """Use the rollout camera order, state anchor and statistics for LeRobot FT."""
+        examples, anchors = self._build_examples(
+            {
+                "states": np.stack([frame["state"] for frame in frames]),
+                "main_images": np.stack([frame["image"] for frame in frames]),
+                "wrist_images": np.stack(
+                    [
+                        [frame["extra_view_image-0"], frame["extra_view_image-1"]]
+                        for frame in frames
+                    ]
+                ),
+                "task_descriptions": [frame["task"] for frame in frames],
+            }
+        )
+        if actions is None:
+            return examples, None
+        encoded = wbc.encode_executed_actions(actions, anchors)
+        normalized = wbc.normalize_executed_actions(
+            encoded, self.action_offset, self.action_scale, self.action_mask
+        )
+        device = next(self.model.flow_head.parameters()).device
+        return examples, torch.as_tensor(normalized, device=device)
 
     def _action_prefix(
         self, context: RTCGuidanceContext, anchors: np.ndarray
@@ -381,6 +409,16 @@ class _GraphActionHead(torch.nn.Module):
         return manager.replay("regular", inputs)["actions"]
 
 
+@dataclass
+class Conditioning:
+    """Frozen multimodal features and the masks used by the action head."""
+
+    features: torch.Tensor
+    attention: torch.Tensor
+    mask: torch.Tensor
+    body: torch.Tensor
+
+
 class QwenMMDiT(torch.nn.Module):
     """Run the Qwen state-token backbone and the Unitree flow-matching head."""
 
@@ -389,6 +427,8 @@ class QwenMMDiT(torch.nn.Module):
         from .action_heads.mmdit import MMDiTFlowmatchingActionHead
 
         self.config = config
+        self.model_path = cfg.model_path
+        self.expo2_ft = None
         self._inference_lock = threading.Lock()
         framework = config.framework
         if not framework.get("robot_state_projector", {}).get(
@@ -427,6 +467,47 @@ class QwenMMDiT(torch.nn.Module):
         if self._uses_vllm or graph is not None:
             self.action_model = _GraphActionHead(head, graph)
 
+    @property
+    def flow_head(self) -> torch.nn.Module:
+        """Return the underlying flow head for fine-tuning and adapter loading."""
+        if isinstance(self.action_model, _GraphActionHead):
+            return self.action_model.head
+        return self.action_model
+
+    @torch.no_grad()
+    def encode(self, examples: list[dict]) -> Conditioning:
+        """Encode each observation once for all action samples and edit sets."""
+        from PIL import Image
+
+        inputs = self.qwen_vl_interface.build_qwenvl_inputs(
+            images=[[Image.fromarray(view) for view in e["image"]] for e in examples],
+            instructions=[e["lang"] for e in examples],
+            image_roles=[e["image_roles"] for e in examples],
+            arm_types=[e["arm_type"] for e in examples],
+            add_generation_prompt=False,
+        )
+        device = inputs["input_ids"].device
+        states = torch.as_tensor(
+            np.stack([np.concatenate([e["state"], e["state_mask"]]) for e in examples]),
+            dtype=torch.float32,
+            device=device,
+        )
+        with torch.autocast(device.type, dtype=torch.bfloat16):
+            features = self.qwen_vl_interface(
+                **inputs,
+                robot_states=states,
+                output_attentions=False,
+                output_hidden_states=True,
+                return_dict=True,
+            ).hidden_states[-1]
+        mask = torch.as_tensor(
+            np.stack([e["action_mask"] for e in examples]), device=device
+        )
+        body = torch.full(
+            (len(examples),), self.body_id, dtype=torch.long, device=device
+        )
+        return Conditioning(features, inputs["attention_mask"].bool(), mask, body)
+
     def predict_action(
         self,
         examples: list[dict],
@@ -435,25 +516,8 @@ class QwenMMDiT(torch.nn.Module):
         inference_timings: dict[str, float] | None = None,
     ) -> dict[str, np.ndarray]:
         """Keep the temporary embedding hook and CUDA graph buffers exclusive through the CPU copy."""
-        from PIL import Image
-
-        images = [[Image.fromarray(view) for view in e["image"]] for e in examples]
         with self._inference_lock:
-            inputs = self.qwen_vl_interface.build_qwenvl_inputs(
-                images=images,
-                instructions=[e["lang"] for e in examples],
-                image_roles=[e["image_roles"] for e in examples],
-                arm_types=[e["arm_type"] for e in examples],
-                add_generation_prompt=False,
-            )
-            device = inputs["input_ids"].device
-            states = torch.as_tensor(
-                np.stack(
-                    [np.concatenate([e["state"], e["state_mask"]]) for e in examples]
-                ),
-                dtype=torch.float32,
-                device=device,
-            )
+            device = next(self.action_model.parameters()).device
             profile = inference_timings is not None and device.type == "cuda"
             if profile:
                 from rlinf.scheduler import Worker
@@ -462,33 +526,25 @@ class QwenMMDiT(torch.nn.Module):
                     Worker.torch_platform.Event(enable_timing=True) for _ in range(3)
                 ]
                 start.record()
-            with torch.autocast(device.type, dtype=torch.bfloat16):
-                features = self.qwen_vl_interface(
-                    **inputs,
-                    robot_states=states,
-                    output_attentions=False,
-                    output_hidden_states=True,
-                    return_dict=True,
-                ).hidden_states[-1]
+            condition = self.encode(examples)
             if profile:
                 middle.record()
-            action_mask = torch.as_tensor(
-                np.stack([e["action_mask"] for e in examples]),
-                device=device,
-                dtype=features.dtype,
-            )
-            body = torch.full(
-                (len(examples),), self.body_id, dtype=torch.long, device=device
-            )
-            with torch.autocast(device.type, dtype=torch.float32):
-                actions = self.action_model.predict_action(
-                    features,
-                    action_mask=action_mask,
-                    encoder_attention_mask=inputs["attention_mask"].bool(),
-                    body_type_ids=body,
-                    action_prefix=action_prefix,
-                    inference_delay=inference_delay,
-                )
+            if self.expo2_ft is not None:
+                if inference_delay:
+                    raise ValueError(
+                        "EXPO²-FT requires synchronous chunks without an RTC prefix."
+                    )
+                actions = self.expo2_ft.act(self.flow_head, condition, examples)
+            else:
+                with torch.autocast(device.type, dtype=torch.float32):
+                    actions = self.action_model.predict_action(
+                        condition.features,
+                        action_mask=condition.mask.to(condition.features.dtype),
+                        encoder_attention_mask=condition.attention,
+                        body_type_ids=condition.body,
+                        action_prefix=action_prefix,
+                        inference_delay=inference_delay,
+                    )
             if profile:
                 end.record()
             result = actions.detach().cpu().numpy()
@@ -526,4 +582,11 @@ def get_model(
             config, {"framework": {"qwenvl": {"base_vlm": cfg.base_vlm}}}
         )
     model = QwenMMDiT(config, cfg)
-    return QwenMMDiTPolicy(model.to(dtype=torch_dtype), cfg, stats).eval()
+    policy = QwenMMDiTPolicy(model.to(dtype=torch_dtype), cfg, stats)
+    if cfg.get("expo2_ft_checkpoint"):
+        from .expo2_ft import UnitreeExpo2
+
+        model.expo2_ft = UnitreeExpo2.load(
+            policy, Path(cfg.expo2_ft_checkpoint), cfg.get("expo2_ft_follow", False)
+        )
+    return policy.eval()

@@ -1,0 +1,18 @@
+# Use finalized RLinf LeRobot shards. Each root can also be a single id_N.
+defaults:
+  - model/starvla_qwen_mmdit@model
+  - ft/expo2_ft@_global_
+  - _self_
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  job:
+    chdir: false
+
+model:
+  model_path: ???
+  base_vlm: null
+  unnorm_key: 410_g1_without_ir_rec
+  backbone_backend: eager

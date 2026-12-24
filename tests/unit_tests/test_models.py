@@ -2361,6 +2361,338 @@ def starvla_preprocessing(monkeypatch):
                 sys.modules.pop(name, None)
 
 
+def test_expo2_ft_cross_scores_nominees_but_bootstraps_locally():
+    from rlinf.algorithms.expo2_ft import Expo2Config, Expo2FT
+
+    torch.manual_seed(31)
+    cfg = Expo2Config(
+        edit_scales=(0.3, 0.4, 0.5), candidates=4, critics=2, subset=2, hidden_dim=16
+    )
+    model = Expo2FT(cfg, feature_dim=3, horizon=2, action_dim=2)
+    obs, base = torch.randn(3, 8, 3), torch.randn(8, 4, 2, 2)
+    rows = torch.arange(len(base))
+
+    # Explicit enumeration is the oracle for Eq. 10, including the unedited draws.
+    def scores(group, view, candidates):
+        features = view[:, None].expand(-1, candidates.size(1), -1)
+        inputs = torch.cat([features, candidates], dim=-1)
+        return torch.cat([q(inputs) for q in group.critics], dim=-1).amin(-1)
+
+    torch.manual_seed(53)
+    nominees, sources, local = [], [], []
+    for group, view in zip(model.sets, obs, strict=True):
+        actions = base.flatten(2)
+        edits = group.edit(view[:, None].expand(-1, 4, -1), actions)
+        candidates = torch.cat([actions, edits], 1)
+        values, idx = scores(group, view, candidates).max(1)
+        nominees.append(candidates[rows, idx])
+        sources.append(idx % 4)
+        local.append(values)
+    nominees = torch.stack(nominees, 1)
+    votes = torch.stack(
+        [
+            scores(group, view, nominees)
+            for group, view in zip(model.sets, obs, strict=True)
+        ]
+    )
+    best = votes.amin(0).argmax(1)
+    assert (best != torch.stack(local).argmax(0)).any()
+    torch.manual_seed(53)
+    selected, origin = model.select(obs, base)
+    torch.testing.assert_close(selected.flatten(1), nominees[rows, best])
+    torch.testing.assert_close(origin, torch.stack(sources, 1)[rows, best])
+
+    torch.manual_seed(8)
+    before = model.bootstrap(obs, base)
+    with torch.no_grad():
+        for q in model.sets[0].targets:
+            q[-1].bias.add_(100)
+    torch.manual_seed(8)
+    after = model.bootstrap(obs, base)
+    torch.testing.assert_close(after[0], before[0] + 100)
+    torch.testing.assert_close(after[1:], before[1:])
+    torch.manual_seed(53)
+    torch.testing.assert_close(model.select(obs, base), (selected, origin))
+
+
+def test_expo2_ft_separates_gradients_and_terminal_targets():
+    from rlinf.algorithms.expo2_ft import Expo2Config, Expo2FT
+
+    cfg = Expo2Config(candidates=2, critics=3, subset=2, hidden_dim=8, tau=0.25)
+    agent = Expo2FT(cfg, feature_dim=2, horizon=2, action_dim=3)
+    obs = torch.randn(3, 3, 2, requires_grad=True)
+    next_obs = torch.randn_like(obs, requires_grad=True)
+    actions = torch.randn(3, 2, 3, requires_grad=True)
+    base = torch.randn(3, 2, 2, 3, requires_grad=True)
+    agent.editor_loss(obs, actions).backward()
+    assert obs.grad is None
+    for group in agent.sets:
+        assert any(p.grad.abs().sum() > 0 for p in group.editor.parameters())
+        assert all(p.grad is None for p in group.critics.parameters())
+    agent.zero_grad(set_to_none=True)
+    reward, done = torch.randn(3), torch.zeros(3)
+    loss = agent.critic_loss(obs, actions, reward, done, next_obs, base)
+    torch.testing.assert_close(
+        loss, agent.critic_loss(obs, actions, reward, done, -next_obs, -base)
+    )
+    torch.testing.assert_close(
+        loss, agent.critic_loss(obs, actions, reward, done, None, None)
+    )
+    clean_targets = copy.deepcopy(agent.sets[0].targets.state_dict())
+    with torch.no_grad():
+        for q in agent.sets[0].targets:
+            q[-1].bias.fill_(float("nan"))
+    torch.testing.assert_close(
+        agent.critic_loss(obs, actions, reward, done, next_obs, base),
+        agent.critic_loss(obs, actions, reward, done, None, None),
+    )
+    agent.sets[0].targets.load_state_dict(clean_targets)
+    loss.backward()
+    for group in agent.sets:
+        assert all(p.grad is None for p in group.editor.parameters())
+        assert all(p.grad is None for p in group.targets.parameters())
+        assert all(p.grad is not None for p in group.critics.parameters())
+    assert obs.grad.flatten(1).abs().sum(1).gt(0).all()
+    assert next_obs.grad is None and base.grad is None and actions.grad is None
+    with torch.no_grad():
+        for group in agent.sets:
+            for p in group.critics.parameters():
+                p.add_(4)
+    agent.update_targets()
+    for group in agent.sets:
+        for target, live in zip(
+            group.targets.parameters(), group.critics.parameters(), strict=True
+        ):
+            torch.testing.assert_close(target, live - 3)
+
+
+def test_expo2_ft_g1_encodes_head_and_wrists_in_channel_order():
+    from rlinf.algorithms.expo2_ft import Expo2Config
+    from rlinf.models.embodiment.starvla.expo2_ft import UnitreeExpo2
+
+    cfg = Expo2Config(edit_scales=(0.05,), critics=1, subset=1, hidden_dim=8)
+    agent = UnitreeExpo2(cfg, horizon=2, normalization="g1", base_fingerprint="base")
+    colors = np.array([[0, 1, 2], [127, 128, 129], [253, 254, 255]], dtype=np.uint8)
+    example = {
+        "image": [np.broadcast_to(color, (32, 48, 3)) for color in colors],
+        "state_mask": np.arange(60) < 35,
+        "state": np.arange(60, dtype=np.float32),
+    }
+    # Compare to an explicit nine-channel input. Swapping wrists keeps all shapes.
+    channels = torch.from_numpy(colors).flatten().float() / 127.5 - 1
+    inputs = []
+    with (
+        torch.no_grad(),
+        agent.encoders[0].register_forward_pre_hook(
+            lambda module, args: inputs.extend(args)
+        ),
+    ):
+        features = agent.features([example])
+    assert features.shape == (1, 1, 576) and torch.isfinite(features).all()
+    pixels, state = inputs
+    torch.testing.assert_close(
+        pixels, channels[None, :, None, None].expand(1, 9, 224, 224)
+    )
+    torch.testing.assert_close(state, torch.arange(35, dtype=torch.float32)[None])
+    with pytest.raises(ValueError, match="right wrist"):
+        agent.features([{**example, "image": example["image"][:2]}])
+
+
+def test_expo2_ft_flow_loss_trains_only_supervised_outputs():
+    pytest.importorskip("diffusers")
+    from rlinf.models.embodiment.starvla.action_heads.mmdit import (
+        MMDiTFlowmatchingActionHead,
+    )
+
+    config = OmegaConf.create(
+        {
+            "framework": {
+                "action_model": {
+                    "action_model_type": "DiT-B",
+                    "diffusion_model_cfg": {
+                        "num_layers": 1,
+                        "cross_attention_dim": 16,
+                        "output_dim": 16,
+                    },
+                    "action_horizon": 3,
+                    "action_dim": 4,
+                    "num_inference_timesteps": 2,
+                    "hidden_size": 16,
+                    "add_pos_embed": False,
+                    "num_timestep_buckets": 1000,
+                    "rtc": True,
+                    "max_delay": 2,
+                    "delay_alpha": 0.5,
+                    "noise_beta_alpha": 1.5,
+                    "noise_beta_beta": 1.0,
+                    "noise_s": 0.999,
+                }
+            }
+        }
+    )
+    head = MMDiTFlowmatchingActionHead(config).requires_grad_(False)
+    head.action_decoder.requires_grad_(True)
+    actions = torch.randn(2, 3, 4)
+    labels = torch.zeros_like(actions, dtype=torch.bool)
+    labels[:, -1, :2] = True
+    loss = head.flow_loss(
+        torch.randn(2, 8, 16),
+        torch.ones(2, 8, dtype=torch.bool),
+        torch.ones(2, dtype=torch.long),
+        actions,
+        torch.tensor([[True, False, True, True]]).expand(2, -1),
+        labels,
+    )
+    loss.backward()
+    grad = head.action_decoder.layer2.weight.grad
+    assert torch.isfinite(loss) and grad[0].abs().sum() > 0
+    assert not grad[1:].any()
+
+
+def test_expo2_ft_flow_loss_defaults_match_starvla_noise_schedule():
+    pytest.importorskip("diffusers")
+    from rlinf.models.embodiment.starvla.action_heads.mmdit import (
+        MMDiTFlowmatchingActionHead,
+    )
+
+    config = OmegaConf.create(
+        {
+            "framework": {
+                "action_model": {
+                    "action_model_type": "DiT-B",
+                    "diffusion_model_cfg": {
+                        "num_layers": 1,
+                        "cross_attention_dim": 16,
+                        "output_dim": 16,
+                    },
+                    "action_horizon": 3,
+                    "action_dim": 4,
+                    "num_inference_timesteps": 2,
+                    "hidden_size": 16,
+                    "add_pos_embed": False,
+                    "num_timestep_buckets": 1000,
+                    "rtc": True,
+                    "max_delay": 2,
+                }
+            }
+        }
+    )
+    head = MMDiTFlowmatchingActionHead(config)
+    loss = head.flow_loss(
+        torch.randn(2, 8, 16),
+        torch.ones(2, 8, dtype=torch.bool),
+        torch.ones(2, dtype=torch.long),
+        torch.randn(2, 3, 4),
+        torch.ones(2, 4, dtype=torch.bool),
+        torch.ones(2, 3, 4, dtype=torch.bool),
+    )
+    assert torch.isfinite(loss)
+
+
+def test_expo2_ft_base_fingerprint_tracks_frozen_weights_and_stats(tmp_path):
+    pytest.importorskip("diffusers")
+    from types import SimpleNamespace
+
+    from safetensors.torch import save_file
+
+    from rlinf.models.embodiment.starvla.action_heads.mmdit import (
+        MMDiTFlowmatchingActionHead,
+    )
+    from rlinf.models.embodiment.starvla.expo2_ft import (
+        _base_fingerprint,
+        _trainable_head,
+    )
+
+    config = OmegaConf.create(
+        {
+            "framework": {
+                "action_model": {
+                    "action_model_type": "DiT-B",
+                    "diffusion_model_cfg": {
+                        "num_layers": 2,
+                        "cross_attention_dim": 16,
+                        "output_dim": 16,
+                    },
+                    "action_horizon": 3,
+                    "action_dim": 4,
+                    "num_inference_timesteps": 2,
+                    "hidden_size": 16,
+                    "add_pos_embed": False,
+                    "num_timestep_buckets": 1000,
+                    "rtc": False,
+                }
+            }
+        }
+    )
+    head = MMDiTFlowmatchingActionHead(config)
+    tuned = _trainable_head(head, 1)
+    stats = np.ones(6, dtype=np.float32)
+    path = tmp_path / "model.safetensors"
+    policy = SimpleNamespace(
+        model=SimpleNamespace(model_path=path),
+        unnorm_key="g1",
+        state_offset=stats,
+        state_scale=stats,
+        action_offset=stats,
+        action_scale=stats,
+    )
+    weights = {
+        "action_model.action_decoder.layer2.weight": head.action_decoder.layer2.weight,
+        "action_model.action_encoder.layer1.weight": head.action_encoder.layer1.weight,
+        "qwen_vl_interface.model.robot_state_projector.weight": torch.zeros(128),
+        "qwen_vl_interface.model.visual.weight": torch.zeros(128, dtype=torch.bfloat16),
+    }
+    save_file(weights, path)
+    original = _base_fingerprint(head, tuned, policy)
+    with torch.no_grad():
+        head.action_decoder.layer2.weight.add_(1)
+    save_file(weights, path)
+    assert _base_fingerprint(head, tuned, policy) == original
+    for name, tensor in weights.items():
+        if name.startswith("action_model.action_decoder"):
+            continue
+        changed = tensor.detach().clone()
+        changed.flatten()[1] += 1
+        save_file({**weights, name: changed}, path)
+        assert _base_fingerprint(head, tuned, policy) != original, name
+    save_file(weights, path)
+    policy.action_scale = stats * 2
+    assert _base_fingerprint(head, tuned, policy) != original
+
+
+def test_expo2_ft_wbc_chunk_round_trip():
+    from rlinf.models.embodiment.starvla import unitree_wbc as wbc
+    from rlinf.models.embodiment.starvla.starvla_qwen_mmdit import _decode_actions
+
+    rng = np.random.default_rng(810)
+    anchors = rng.normal(size=(2, 60))
+    relative = rng.normal(scale=0.15, size=(2, 30, 54))
+    mask = wbc.build_unitree_fullbody_action_mask()
+    relative[..., ~mask] = 0
+    commands = np.stack(
+        [
+            _decode_actions(row, anchor)
+            for row, anchor in zip(relative, anchors, strict=True)
+        ]
+    )
+    encoded = wbc.encode_executed_actions(commands, anchors)
+    np.testing.assert_allclose(encoded, relative, atol=1e-6)
+
+    offset = rng.normal(scale=0.2, size=54).astype(np.float32)
+    scale = np.abs(rng.normal(size=54)).astype(np.float32) + 0.1
+    scale[~mask] = 0
+    normalized = wbc.normalize_executed_actions(encoded, offset, scale, mask)
+    assert not normalized[..., ~mask].any()
+    np.testing.assert_allclose(
+        normalized[..., mask],
+        (encoded[..., mask] - offset[mask]) / scale[mask],
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        normalized * scale + offset, np.where(mask, encoded, offset), atol=1e-5
+    )
+
+
 def test_starvla_device_views_match_host_clipping(starvla_preprocessing):
     images = torch.linspace(-20, 300, 2 * 4 * 5 * 3).reshape(2, 4, 5, 3)
     obs = {"main_images": images, "task_descriptions": ["pick", "place"]}

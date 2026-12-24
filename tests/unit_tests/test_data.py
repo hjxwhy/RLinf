@@ -2873,6 +2873,69 @@ def test_pipeline_flushes_each_epoch_to_the_actor_specific_key():
         assert (2, epoch_id) not in collector._output._accumulators
 
 
+def test_expo2_ft_replay_separates_outcomes_and_uses_post_chunk_observation(tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    import pyarrow.parquet as pq
+
+    from rlinf.data.datasets.expo2_ft import ChunkReplay
+
+    root = tmp_path / "rank_0"
+    shard = root / "id_0.partial"
+    (shard / "meta").mkdir(parents=True)
+    (shard / "meta/info.json").write_text(
+        json.dumps({"features": {}, "data_path": "data.parquet"})
+    )
+    (shard / "meta/tasks.jsonl").write_text(
+        json.dumps({"task": "pick", "task_index": 0})
+    )
+    episodes, rows = [], []
+    for i, label in enumerate([True, False, None]):
+        episodes.append(
+            json.dumps(
+                {
+                    "episode_index": i,
+                    "length": 5,
+                    "data/file_index": 0,
+                    "data/chunk_index": 0,
+                }
+            )
+        )
+        for t in range(5):
+            rows.append(
+                {
+                    "episode_index": i,
+                    "frame_index": t,
+                    "task_index": 0,
+                    "done": t == 4 and label is not None,
+                    "is_success": bool(label),
+                    "actions": [10 * i + t],
+                    "state": [t],
+                    "segment_id": int(i == 1 and t >= 2),
+                }
+            )
+    (shard / "meta/episodes.jsonl").write_text("\n".join(episodes))
+    pq.write_table(pa.Table.from_pylist(rows), shard / "data.parquet")
+    replay = ChunkReplay(horizon=3, gamma=0.5)
+    assert replay.refresh(tmp_path) == 0
+    shard.rename(root / "id_0")
+    assert replay.refresh(tmp_path) == 2
+    assert replay.refresh(tmp_path) == 0
+    assert (len(replay), replay.successes) == (4, 3)
+    first, success, failure = replay[0], replay[2], replay[3]
+    assert first.observation["task"] == "pick"
+    np.testing.assert_array_equal(first.actions[:, 0], [0, 1, 2])
+    assert first.next_observation["state"].item() == 3
+    assert (first.reward, first.discount) == (0, 0.125)
+    assert (success.next_observation, success.reward, success.discount) == (
+        None,
+        0.25,
+        0,
+    )
+    assert (failure.next_observation, failure.reward, failure.discount) == (None, 0, 0)
+    np.testing.assert_array_equal(failure.actions[:, 0], [12, 13, 14])
+    assert all(x.actions[0, 0] < 10 for x in replay.sample(12, success_only=True))
+
+
 def test_elastic_collector_retires_only_the_replaced_producer():
     cfg = _config(
         runner={"enable_elastic_env": True}, env={"train": {"total_num_envs": 2}}

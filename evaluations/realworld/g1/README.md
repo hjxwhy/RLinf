@@ -92,6 +92,32 @@ Open the [dashboard](http://127.0.0.1:8765) on each robot PC once the evaluation
 - **停止下发并回位** returns the arms to the initial pose, holds them there and opens both grippers while predictions continue. **停止推理并回位** also stops predictions. Both actions move the robot. Even when both robots stop inference, the workers stay ready and the model stays loaded.
 - **退出客户端** ends the current robot's session. The last exit ends the run, including collection. If all Ray nodes are still online, repeat step 3 to start another run.
 
+## Fine-tune StarVLA with EXPO²-FT
+
+This G1 adaptation combines [EXPO² action selection](https://arxiv.org/pdf/2612.09497#page=6) with [EXPO-FT visual replay](https://github.com/pd-perry/expo-ft). Each of three independent sets has a ResNetV2, a one-step editor and ten critics. The critics train their set's encoder on head and wrist views. Each set nominates one chunk, then all sets score the nominees. Only wrist poses and grippers receive edits.
+
+### Train from an archive
+
+Point `data.offline` at the `online_lerobot` directory from a labeled `--lerobot` or `--pico` run. Replace `<run>` below. The single-GPU learner runs without Ray or robot connections.
+
+```bash
+bash evaluations/realworld/g1/gpu.sh --train-expo2-ft \
+    data.offline=logs/<run>/online_lerobot runner.max_steps=10
+```
+
+The learner samples complete 30-step windows of executed commands. It skips unlabeled episodes and unfinished shards. Both outcomes train the critics and editors. By default, the MMDiT decoder learns from all successful windows, including autonomous actions. With no successes, that update waits. Qwen stays frozen. See the [training config](../../../examples/embodiment/config/ft/expo2_ft.yaml) for the candidate count, batch size and optional trainable DiT blocks.
+
+Keep the same base weights and `G1_UNNORM_KEY` for training and rollout. Append `runner.resume=true runner.max_steps=20` to continue to 20 total steps.
+
+After the two robots join Ray, preview the saved weights without sending commands.
+
+```bash
+bash evaluations/realworld/g1/gpu.sh --robots 2 --observe-only \
+    --expo2-ft outputs/expo2_ft/latest.pt
+```
+
+For standalone evaluation, to load new checkpoints between predictions, replace `--expo2-ft` with `--follow-expo2-ft` and use a path visible to both processes. A reload can occur mid-episode and increase latency. Check end-to-end timing in preview first. EXPO²-FT uses synchronous chunks and does not support `--rtc`.
+
 ## Configure transport for RL training
 
 To train a Hugging Face policy, append `+transport=realworld` to your [synchronous](../../../examples/embodiment/run_realworld.sh) or [asynchronous](../../../examples/embodiment/run_realworld_async.sh) training command.

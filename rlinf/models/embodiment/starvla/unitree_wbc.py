@@ -190,6 +190,59 @@ def _compose_ee9(anchor_9: np.ndarray, rel_6_chunk: np.ndarray) -> np.ndarray:
     return np.concatenate([xyz_abs, rot6d_abs], axis=1).astype(np.float32)
 
 
+def encode_executed_actions(actions: np.ndarray, anchors: np.ndarray) -> np.ndarray:
+    """Invert WBC decoding for [B,H,40] commands against [B,60] initial states."""
+    if (
+        actions.ndim != 3
+        or actions.shape[-1] != 40
+        or anchors.shape != (len(actions), 60)
+    ):
+        raise ValueError(
+            f"Expected WBC [B,H,40] and [B,60], got {actions.shape} and {anchors.shape}"
+        )
+    batch, horizon, _ = actions.shape
+    encoded = np.zeros((batch, horizon, 54), dtype=np.float32)
+    for i, side in enumerate(("left", "right")):
+        # Every pose in a chunk is relative to the same measured SE(3) anchor.
+        start = anchors[:, STATE_SLICES[f"{side}_xyz_rot6d"]]
+        pose = actions[..., i * 6 : i * 6 + 6]
+        base = pose_to_se3(start[:, :3], _rot6d_to_matrix(start[:, 3:]))
+        rotation = Rotation.from_euler("xyz", pose[..., 3:].reshape(-1, 3)).as_matrix()
+        absolute = pose_to_se3(pose[..., :3], rotation.reshape(batch, horizon, 3, 3))
+        relative = se3_inverse(base)[:, None] @ absolute
+        encoded[..., SLICES[f"{side}_xyz_rotvec"]] = np.concatenate(
+            (relative[..., :3, 3], matrix_to_rotvec(relative[..., :3, :3])), axis=-1
+        )
+        encoded[..., SLICES[f"{side}_gripper"]] = actions[..., 12 + i : 13 + i]
+        encoded[..., SLICES[f"{side}_leg_joint"]] = actions[
+            ..., 14 + 6 * i : 20 + 6 * i
+        ]
+    encoded[..., SLICES["waist_joint"]] = actions[..., 26:29]
+    encoded[..., SLICES["base_vx_vy"]] = actions[..., 29:31]
+    encoded[..., SLICES["base_vw"]] = actions[..., 31:32]
+    encoded[..., SLICES["height"]] = actions[..., 32:33]
+    return encoded
+
+
+def normalize_executed_actions(
+    encoded: np.ndarray,
+    offset: np.ndarray,
+    scale: np.ndarray,
+    mask: np.ndarray,
+) -> np.ndarray:
+    """Normalize active action dimensions; inactive or constant slots stay zero."""
+    width = len(offset)
+    if encoded.shape[-1] != width or scale.shape != (width,) or mask.shape != (width,):
+        raise ValueError(
+            f"Expected action width {width} with matching statistics and mask, "
+            f"got {encoded.shape[-1]}, {scale.shape} and {mask.shape}."
+        )
+    normalized = np.zeros_like(encoded, dtype=np.float32)
+    active = mask.astype(bool) & (scale != 0)
+    normalized[..., active] = (encoded[..., active] - offset[active]) / scale[active]
+    return normalized
+
+
 def reanchor_relative_prefix(
     prefix_norm: np.ndarray,  # (d, 54) normalized action prefix, relative to old_state_unnorm
     old_state_unnorm: np.ndarray,  # (60,) state anchor the prefix was originally computed against

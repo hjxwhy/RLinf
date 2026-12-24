@@ -1,0 +1,31 @@
+data:
+  offline: null
+  replay_episodes: 8
+  offline_ratio: 0.5
+
+algorithm:
+  gamma: 0.99
+  actor_success_only: true
+  # One update to each editor and the VLA per group of REDQ steps.
+  utd_ratio: 1
+  batch_size: 1
+  lr: 0.0003
+  base_lr: 0.00001
+  # Always update the action decoder. Optionally unfreeze the last N DiT blocks.
+  trainable_blocks: 0
+  improvement:
+    edit_scales: [0.05, 0.05, 0.05]
+    # Two draws per robot keep the two-robot batch small on a single GPU.
+    candidates: 2
+    critics: 10
+    subset: 2
+    hidden_dim: 256
+    tau: 0.005
+
+runner:
+  seed: 42
+  max_steps: 10
+  checkpoint: outputs/expo2_ft/latest.pt
+  resume: false
+  save_interval: 10
+  updates_per_episode: 1

@@ -204,6 +204,8 @@ class QwenDoubleStreamAttnProcessor2_0:
             if attention_mask is None
             else AttentionBackendName.FLASH_VARLEN
         )
+        if joint_query.device.type != "cuda":
+            default_backend = AttentionBackendName.NATIVE
         backend = self._attention_backend or default_backend
 
         if backend in flash_backends:

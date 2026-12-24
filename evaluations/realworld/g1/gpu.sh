@@ -7,7 +7,10 @@ cd "$here/../../.."
 source "$here/cluster.env"
 
 usage() {
-    echo "Usage: gpu.sh --head-only | gpu.sh [--robots 1|2] [--rtc | --collect | --lerobot | --pico] [--observe-only]"
+    echo "Usage: gpu.sh --head-only | gpu.sh [--robots 1|2] [--rtc | --collect | --lerobot | --pico] [--observe-only] [--expo2-ft FILE]"
+    echo "  --train-expo2-ft data.offline=DIR [overrides...]  Fine-tune from LeRobot replay without Ray."
+    echo "  --expo2-ft FILE  Load a fixed EXPO²-FT checkpoint for synchronous inference."
+    echo "  --follow-expo2-ft FILE  Also pick up newly published weights between predictions."
     echo "  --lerobot  Alias for --collect."
     echo "  --pico     Enable PICO takeover and collect DAgger episodes."
     echo "  --collect  Save DAgger episodes to LeRobot without training."
@@ -18,12 +21,19 @@ flags=()
 collect=false
 pico=false
 head_only=false
+expo_checkpoint=
+expo_follow=false
+train_expo=false
 overrides=()
+if [[ ${1:-} == --train-expo2-ft ]]; then
+    train_expo=true
+    shift
+fi
 if [[ $# == 1 && $1 == --head-only ]]; then
     head_only=true
     shift
 fi
-while (( $# )); do
+while ! "$train_expo" && (( $# )); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         --robots)
@@ -36,6 +46,10 @@ while (( $# )); do
         --) shift; overrides=("$@"); break ;;
         --collect|--lerobot) collect=true ;;
         --pico) pico=true; collect=true ;;
+        --expo2-ft|--follow-expo2-ft)
+            [[ $1 == --follow-expo2-ft ]] && expo_follow=true
+            expo_checkpoint=$(realpath -e "${2:?Expected an EXPO²-FT checkpoint}")
+            shift ;;
         --rtc|--observe-only) flags+=("$1") ;;
         *) usage >&2; exit 2 ;;
     esac
@@ -47,8 +61,8 @@ elif (( ${#overrides[@]} )); then
     usage >&2
     exit 2
 fi
-if "$collect" && [[ " ${flags[*]} " == *" --rtc "* ]]; then
-    echo "Collection requires synchronous sessions. Omit --rtc." >&2
+if { "$collect" || [[ -n $expo_checkpoint ]]; } && [[ " ${flags[*]} " == *" --rtc "* ]]; then
+    echo "Collection and EXPO²-FT require synchronous sessions. Omit --rtc." >&2
     exit 2
 fi
 
@@ -75,6 +89,11 @@ export TRITON_CACHE_DIR="$G1_RUNTIME_DIR/triton" CUDA_CACHE_PATH="$G1_RUNTIME_DI
 model_dir="$HOME/codes/starVLA/playground/Checkpoints/mmdit_unitree_410_replay_cotrain_brainco_50k"
 checkpoint=${G1_CHECKPOINT:-$model_dir/final_model/model.safetensors}
 vlm=${G1_BASE_VLM:-$HOME/Documents/model/qwen3_vl_4b_full_er_2_with_action/checkpoint-20000}
+if "$train_expo"; then
+    exec python examples/embodiment/train_expo2_ft.py \
+        "model.model_path=$checkpoint" "model.base_vlm=$vlm" \
+        "model.unnorm_key=${G1_UNNORM_KEY:-410_g1_without_ir_rec}" "$@"
+fi
 if [[ ! -s "$G1_TOKEN_FILE" ]]; then
     echo "Expected a Ray token at $G1_TOKEN_FILE." >&2
     exit 1
@@ -105,6 +124,10 @@ fi
 # The multi-robot launcher generates one hardware entry per rank with only node_rank.
 interfaces=("$G1_DDS_INTERFACE" "$G1_ROBOT_2_DDS_INTERFACE")
 hardware=()
+if [[ -n $expo_checkpoint ]]; then
+    hardware+=("++rollout.model.expo2_ft_checkpoint=$expo_checkpoint"
+               "++rollout.model.expo2_ft_follow=$expo_follow")
+fi
 if ! "$collect"; then
     hardware+=(env.eval.max_steps_per_rollout_epoch=108000 env.eval.max_episode_steps=null)
 elif "$pico"; then
