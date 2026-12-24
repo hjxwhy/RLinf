@@ -443,6 +443,8 @@ jobs:
               - 'rlinf/models/embodiment/dexbotic_pi/**'
               - 'examples/embodiment/config/model/*dexbotic*'
             embodied_starvla: &embodied_starvla
+              - 'rlinf/runners/collection_runner.py'
+              - 'rlinf/workers/actor/collector_actor_worker.py'
               - 'rlinf/models/embodiment/starvla/**'
               - 'rlinf/models/embodiment/qwen_vl/**'
               - 'requirements/embodied/models/starvla.txt'
@@ -809,6 +811,9 @@ jobs:
               - 'rlinf/models/embodiment/mlp_policy/**'
               - '.github/workflows/unit-tests.yml'
             unit_accel: &unit_accel
+              - 'rlinf/runners/collection_runner.py'
+              - 'rlinf/workers/actor/collector_actor_worker.py'
+              - 'rlinf/models/embodiment/starvla/**'
               - 'tests/conftest.py'
               - 'tests/unit_tests/test_channel.py'
               - 'tests/unit_tests/test_cluster_config.py'

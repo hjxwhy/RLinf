@@ -4054,23 +4054,24 @@ def test_lerobot_resume_reserves_incomplete_shard_ids(tmp_path, caplog):
     assert partial.is_dir() and str(partial) in caplog.text
 
 
-def test_lerobot_archive_error_preserves_pending_episodes(tmp_path):
-    """Keep the pending episode and original error when the archive cannot be written."""
+def _online_archive_actor(tmp_path, finalize_interval):
     import logging
-    import threading
 
     from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
-    from rlinf.workers.actor.fsdp_dagger_policy_worker import EmbodiedDAGGERFSDPPolicy
+    from rlinf.workers.actor.async_fsdp_dagger_policy_worker import (
+        AsyncEmbodiedDAGGERFSDPPolicy,
+    )
 
     pytest.importorskip("lerobot")
-    actor = object.__new__(EmbodiedDAGGERFSDPPolicy)
+    actor = object.__new__(AsyncEmbodiedDAGGERFSDPPolicy)
+    actor.enable_online_lerobot = True
     actor.cfg = OmegaConf.create(
         {
             "algorithm": {
                 "dagger": {
                     "online_lerobot": {
                         "data_path": str(tmp_path),
-                        "finalize_interval": 1,
+                        "finalize_interval": finalize_interval,
                     }
                 }
             }
@@ -4080,14 +4081,71 @@ def test_lerobot_archive_error_preserves_pending_episodes(tmp_path):
     actor._logger = logging.getLogger(__name__)
     actor._accelerator_type = None
     actor._timer_metrics = {}
-    actor._lerobot_archive_error = None
-    actor._last_lerobot_episode_time = actor._pending_archive_path = None
-    actor._pending_archive_episodes = []
-    actor._pending_archive_lock = threading.RLock()
-    actor._next_lerobot_archive_id = 0
+    actor._init_archive()
     actor.dataset = RollingLeRobotDataset(
         root_dir=tmp_path, chunk_size=1, in_memory_mode=True
     )
+    return actor
+
+
+@pytest.mark.placement
+def test_dagger_replay_stops_without_a_final_shard():
+    """The receiver must exit even after the last producer went offline."""
+    from rlinf.scheduler import Channel, Cluster
+    from rlinf.workers.actor.async_fsdp_dagger_policy_worker import (
+        AsyncEmbodiedDAGGERFSDPPolicy,
+    )
+
+    Cluster(num_nodes=1)
+    channel = Channel.create("DaggerReplayStop")
+    actor = object.__new__(AsyncEmbodiedDAGGERFSDPPolicy)
+    actor.cfg = _config()
+    actor.enable_online_lerobot = False
+    actor.replay_buffer = TrajectoryReplayBuffer()
+    trajectory = _scalar_trajectory(1)
+    trajectory.intervene_flags = torch.ones(1, 1, 1, dtype=torch.bool)
+
+    async def run():
+        channel.put(trajectory)
+        await actor.recv_rollout_trajectories(channel)
+        try:
+            await asyncio.wait_for(actor._wait_for_replay_buffer_ready(1), timeout=10)
+        finally:
+            await actor.stop()
+        assert len(actor.replay_buffer) == 1
+        assert not actor._recv_thread.is_alive()
+
+    try:
+        asyncio.run(run())
+    finally:
+        actor.replay_buffer.close()
+        channel.close()
+
+
+def test_lerobot_archive_on_async_stop(tmp_path):
+    """Persist a received episode when training ends between checkpoints."""
+    actor = _online_archive_actor(tmp_path, finalize_interval=8)
+    actor._append_lerobot_episode(
+        [
+            {
+                "state": np.zeros(2, np.float32),
+                "actions": np.ones(2, np.float32),
+                "done": np.array([True]),
+                "is_success": np.array([True]),
+                "task": "pick",
+            }
+        ]
+    )
+    path = tmp_path / "rank_0" / "id_0"
+    assert not path.exists()
+    asyncio.run(actor.stop())
+    info = actor.dataset.archived_shard_info(path)
+    assert info is not None and info["num_frames"] == 1
+
+
+def test_lerobot_archive_error_preserves_pending_episodes(tmp_path):
+    """Keep the pending episode and original error when the archive cannot be written."""
+    actor = _online_archive_actor(tmp_path, finalize_interval=1)
     assert actor._lerobot_io_stats() == {
         "recv/last_episode_age_s": -1,
         "archive/errors": 0,
@@ -9633,3 +9691,180 @@ def test_dynamic_rollout_result_multimodal_merge_split_and_batch(monkeypatch):
         for t in padded_empty["response_mask"]
     )
     assert padded_empty["multi_modal_inputs"] == [None, None]
+
+
+@pytest.mark.placement
+def test_dagger_collection_actor_flushes_on_stream_end(tmp_path):
+    """A reconnect drops unfinished frames and the final label survives shutdown."""
+    pytest.importorskip("lerobot")
+    from rlinf.data.datasets.dagger.lerobot_io import LeRobotEpisode
+    from rlinf.envs import EnvClient
+    from rlinf.envs.env import VectorEnv
+    from rlinf.runners.collection_runner import CollectionRunner
+    from rlinf.scheduler import Cluster
+    from rlinf.scheduler.hardware.accelerators.accelerator import AcceleratorUtil
+    from rlinf.utils.placement import EmbodiedComponentPlacement
+    from rlinf.workers.actor.collector_actor_worker import DataCollectorActorWorker
+
+    class Device(VectorEnv):
+        num_envs = 1
+
+        def __init__(self, rank, generation):
+            self.rank = rank
+            self.generation = generation
+            self.tick = 0
+
+        def bind_session_probe(self, probe):
+            self.probe = probe
+
+        def wait_for_operator(self):
+            self.probe()
+            return "control" if self.tick else "policy"
+
+        def get_hold_actions(self, fallback=None):
+            return np.zeros((1, 2), dtype=np.float32)
+
+        def reset(self, **kwargs):
+            return {
+                "states": torch.tensor(
+                    [[self.rank, self.generation]], dtype=torch.float32
+                ),
+                "main_images": torch.full(
+                    (1, 16, 16, 3), self.rank + 5, dtype=torch.uint8
+                ),
+                "task_descriptions": [f"task-{self.rank}"],
+            }, {}
+
+        def step(self, actions):
+            if self.rank == 1 and self.generation == 1 and self.tick:
+                raise ConnectionError("Disconnect before the operator label")
+            self.tick += 1
+            obs, _ = self.reset()
+            label, exit_requested = self.tick == 2, self.tick == 3
+            expected = (
+                torch.zeros_like(obs["states"])
+                if label or exit_requested
+                else obs["states"]
+            )
+            torch.testing.assert_close(torch.as_tensor(actions).reshape(1, 2), expected)
+            info = {
+                "intervention_mask": torch.tensor([[False, True]]),
+                "intervene_flag": torch.tensor([True]),
+                "intervene_action": obs["states"],
+            }
+            if label or exit_requested:
+                info = {
+                    "final_info": {
+                        "episode": {},
+                        "operator_truncated": exit_requested,
+                        "record_reset": exit_requested,
+                        "pre_record": True,
+                        "success": bool(self.rank),
+                    },
+                    "final_observation": obs,
+                }
+            return (
+                [obs],
+                torch.zeros(1, 1),
+                torch.tensor([[label]]),
+                torch.tensor([[exit_requested]]),
+                [info],
+            )
+
+        def update_reset_state_ids(self):
+            pass
+
+    class Envs(AsyncEnvWorker):
+        def _setup_env_and_wrappers(self, *args, **kwargs):
+            root = EnvClient.launch(
+                lambda: Device(self._rank, self.generation), num_envs=1
+            ).sync()
+            self._root_env_clients.append(root)
+            root.connect()
+            return [root.slot(0)]
+
+    class Rollout(AsyncMultiStepRolloutWorker):
+        def __init__(self, cfg):
+            with patch.object(
+                AcceleratorUtil, "get_torch_platform", return_value=torch.cpu
+            ):
+                super().__init__(cfg)
+
+        def init_worker(self):
+            self.setup_sample_params()
+
+        def _predict_rollout_actions(self, policy_input, **kwargs):
+            actions = policy_input.obs["states"].unsqueeze(1)
+            return actions, {"forward_inputs": {"action": actions.flatten(1)}}
+
+    cfg = _config(
+        cluster={
+            "num_nodes": 1,
+            "component_placement": {
+                "actor": {"node_group": "node", "placement": 0},
+                "rollout": {"node_group": "node", "placement": 0},
+                "env": {"node_group": "node", "placement": "0:0-1"},
+            },
+        },
+        runner={"enable_elastic_env": True},
+        env={
+            "train": {
+                "env_type": "real",
+                "manual_labels": True,
+                "total_num_envs": 2,
+                "max_episode_steps": None,
+                "video_cfg": {"save_video": False},
+            },
+            "obs_compression": {"enable": True, "codec": "zstd_delta", "level": 1},
+        },
+        actor={"model": {"model_type": "mlp", "action_dim": 2}},
+        rollout={"collect_prev_infos": False, "collect_final_values": False},
+        algorithm={
+            "loss_type": "embodied_dagger",
+            "dagger": {
+                "online_lerobot": {
+                    "enabled": True,
+                    "data_path": str(tmp_path),
+                    "finalize_interval": 8,
+                }
+            },
+        },
+        weight_syncer={
+            "type": "bucket",
+            "bucket": {"bucket_size": 1024, "load_instant": False},
+        },
+    )
+    (tmp_path / "rank_0/id_2.partial").mkdir(parents=True)
+    cluster = Cluster(num_nodes=1)
+    placement = EmbodiedComponentPlacement(cfg, cluster)
+    actor = DataCollectorActorWorker.create_group(cfg).launch(
+        cluster,
+        name="DaggerCollect",
+        placement_strategy=placement.get_strategy("actor"),
+        failover=False,
+    )
+    rollout = Rollout.create_group(cfg).launch(
+        cluster,
+        name="RolloutGroup",
+        placement_strategy=placement.get_strategy("rollout"),
+        failover=False,
+    )
+    env = Envs.create_group(cfg).launch(
+        cluster,
+        name="EnvGroup",
+        placement_strategy=placement.get_strategy("env"),
+        **Envs.recovery_options(cfg),
+    )
+    CollectionRunner(cfg, rollout, env, actor).run()
+    episodes = list(LeRobotEpisode.read_shard(tmp_path / "rank_0/id_3"))
+    assert len(episodes) == 2
+    for ep in episodes:
+        assert len(ep.table) == 1
+        frame = ep.frame(0)
+        rank = frame["env_rank"].item()
+        assert frame["task"] == f"task-{rank}"
+        assert frame["is_success"].item() == bool(rank)
+        assert frame["actions"][0] == rank
+        assert frame["actions"][1] > rank
+        np.testing.assert_array_equal(frame["intervention_mask"], [False, True])
+    assert {ep.frame(0)["env_rank"].item() for ep in episodes} == {0, 1}

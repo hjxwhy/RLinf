@@ -18,11 +18,16 @@ from __future__ import annotations
 
 import io
 import json
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
+
+if TYPE_CHECKING:
+    import pyarrow as pa
 
 # Parquet index / metadata columns that should not be chunked along the time
 # axis — they are scalar per frame and have no meaningful "window" semantics.
@@ -118,6 +123,38 @@ def _read_lerobot_episodes(path: Path) -> list[dict[str, Any]]:
     for metadata_path in metadata_paths:
         records.extend(pq.read_table(metadata_path).to_pylist())
     return records
+
+
+@dataclass
+class LeRobotEpisode:
+    """A single archived episode with compressed images decoded on demand."""
+
+    path: Path
+    table: pa.Table
+    features: dict[str, Any]
+    tasks: dict[int, str]
+
+    @classmethod
+    def read_shard(cls, path: Path) -> Iterator[LeRobotEpisode]:
+        """Separate episodes even when LeRobot packs several into one file."""
+        import pyarrow.parquet as pq
+
+        info = json.loads((path / "meta/info.json").read_text())
+        tasks = _read_lerobot_tasks(path / "meta/tasks.jsonl")
+        for episode in _read_lerobot_episodes(path):
+            parquet = _episode_parquet_path(path, info, episode)
+            index = episode["episode_index"]
+            table = pq.read_table(parquet, filters=[("episode_index", "=", index)])
+            if len(table) != episode["length"]:
+                raise ValueError(
+                    f"Expected {episode['length']} frames in {parquet} episode {index}, got {len(table)}"
+                )
+            yield cls(path, table, info["features"], tasks)
+
+    def frame(self, index: int) -> dict[str, Any]:
+        """Decode one frame with the same field conversions as DAgger."""
+        row = self.table.slice(index, 1).to_pylist()[0]
+        return _lerobot_row_to_frame(row, self.path, self.features, self.tasks)
 
 
 def _load_lerobot_episode_frames(

@@ -29,6 +29,7 @@ from torch.utils.data import Dataset
 
 from rlinf.data.datasets.dagger.in_memory_store import InMemoryArrowStore
 from rlinf.data.datasets.dagger.lerobot_io import (
+    LeRobotEpisode,
     _episode_parquet_path,
     _hf_column_to_numpy_bool_1d,
     _load_lerobot_episode_frames,
@@ -282,7 +283,9 @@ class RollingLeRobotDataset(Dataset):
             image_transforms=self.image_transforms,
         )
 
-    def append_episode_to_memory(self, path: str | Path, ep_frames: list[dict]) -> None:
+    def append_episode_to_memory(
+        self, path: str | Path, ep_frames: list[dict]
+    ) -> LeRobotEpisode | None:
         if not ep_frames:
             return
         path = Path(path)
@@ -368,6 +371,10 @@ class RollingLeRobotDataset(Dataset):
                 self._num_physical_frames(),
                 len(self),
             )
+
+        return LeRobotEpisode(
+            path, prepared_episode["dataset"].data.table, {}, prepared_episode["tasks"]
+        )
 
     def _evict_stale_shards(self) -> int:
         """Remove shard stores from RAM whose frames are all before the window.
