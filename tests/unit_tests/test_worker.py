@@ -67,7 +67,11 @@ from rlinf.scheduler.worker.worker import (
     WorkerCMDType,
     _TrackedRLock,
 )
-from rlinf.scheduler.worker.worker_group import WorkerGroup
+from rlinf.scheduler.worker.worker_group import (
+    WorkerGroup,
+    WorkerGroupFuncExecutionError,
+    WorkerGroupFuncResult,
+)
 
 MAX_NON_NV_ACCELERATORS = 2
 
@@ -399,6 +403,219 @@ class TestWorkerGroup:
         assert restored._inflight_results == {}
         assert restored._active_recovery_ranks == set()
         assert restored._pending_recovery_ranks == set()
+
+    @pytest.mark.placement
+    def test_recovery_tolerates_slow_manager_poll(self, cluster: Cluster):
+        """A single slow registration check must not consume a second restart."""
+
+        class ReconnectingWorker(Worker):
+            def reconnect(self):
+                if self.generation == 1:
+                    raise ConnectionError("injected disconnect")
+                return self.generation
+
+        group = ReconnectingWorker.create_group().launch(
+            cluster,
+            NodePlacementStrategy([0]),
+            name="slow_registration",
+            max_restarts=1,
+            max_func_retries=1,
+            failover=False,
+        )
+        manager = WorkerManager.get_proxy()
+        read_info = manager.get_worker_info
+        delayed = False
+
+        def slow_read(address, **kwargs):
+            nonlocal delayed
+            info = read_info(address, **kwargs)
+            if not delayed and info is not None and info.alive and info.generation == 2:
+                delayed = True
+                raise ray.exceptions.GetTimeoutError()
+            return info
+
+        try:
+            with patch.object(manager, "get_worker_info", slow_read):
+                assert group.reconnect().wait() == [2]
+                assert delayed
+        finally:
+            group.shutdown()
+
+    @pytest.mark.placement
+    @pytest.mark.parametrize("cancel", [True, False], ids=["one_rank", "rpc_failure"])
+    def test_recovery_repairs_partial_state_update(self, cluster: Cluster, cancel):
+        """Interrupt a real update after the survivor receives the proposed size."""
+        group = BasicTestWorker.create_group().launch(
+            cluster,
+            NodePlacementStrategy([0, 0, 0]),
+            name=f"partial_refresh_{cancel}",
+            failover=False,
+        )
+        manager = CommandManager.get_proxy()
+        submit = manager.put_command
+        interrupted = None
+
+        def interrupt_once(address, cmd, **kwargs):
+            nonlocal interrupted
+            submit(address, cmd, **kwargs)
+            if interrupted is None and cmd.function_name == "update_state":
+                interrupted = cmd.id
+                if not cancel:
+                    raise TimeoutError("injected failure after first submission")
+                with group._recovery_state_lock:
+                    group._cancelled_recovery_ranks.add(1)
+
+        try:
+            group._scale_down_if_active([1, 2], force=True, clear_auto_recovery=False)
+            with (
+                patch.object(manager, "put_command", interrupt_once),
+                patch.object(
+                    manager, "cleanup_request", wraps=manager.cleanup_request
+                ) as cleanup,
+            ):
+                recovered = group._recover_failed_workers([1, 2])
+            assert interrupted is not None
+            assert any(call.args[0] == interrupted for call in cleanup.call_args_list)
+            # The failure belongs to rank 1's update. Rank 2 commits independently.
+            assert recovered == [2]
+            assert group.get_world_size().wait() == [2, 2]
+        finally:
+            group.shutdown()
+
+    @pytest.mark.placement
+    @pytest.mark.parametrize("remove", [False, True], ids=["relapse", "scale_down"])
+    def test_independent_rank_recovery(self, cluster: Cluster, tmp_path, remove):
+        """A stalled replacement must neither receive RPCs nor block its peer."""
+        waiting, release = tmp_path / "waiting", tmp_path / "release"
+
+        class Rejoining(Worker):
+            def _is_ready(self):
+                if self._rank == 1 and self.generation == 2:
+                    waiting.touch()
+                    while not release.exists():
+                        time.sleep(0.02)
+                return super()._is_ready()
+
+            def update_state(self, world_size):
+                if self._rank == 1 and self.generation == 2:
+                    raise ConnectionError("lost again during membership update")
+                super().update_state(world_size)
+
+            def disconnect_once(self):
+                if self.generation == 1:
+                    raise ConnectionError("device disconnected")
+                return self.generation
+
+            def identity(self):
+                return self._rank, self.generation, self._world_size
+
+        group = Rejoining.create_group().launch(
+            cluster,
+            NodePlacementStrategy([0, 0, 0]),
+            name=f"independent_rejoin_{remove}",
+            max_restarts=-1,
+            max_func_retries=-1,
+        )
+
+        def wait_until(ready):
+            deadline = time.monotonic() + 30
+            while not ready():
+                assert time.monotonic() < deadline, "Recovery did not make progress"
+                time.sleep(0.05)
+
+        with patch.object(
+            WorkerGroupFuncResult, "_handle_unrecoverable_failure"
+        ) as fatal:
+            try:
+                slow = group.execute_on(1).disconnect_once()
+                wait_until(waiting.exists)
+                queued = group.execute_on(1).identity()
+                peer = group.execute_on(2).disconnect_once()
+                wait_until(peer.done)
+                assert peer.wait() == [2]
+                assert not queued.done()
+                assert group.execute_on(0, 2).identity().wait() == [
+                    (0, 1, 2),
+                    (2, 2, 2),
+                ]
+                if remove:
+                    group.scale_down([1], force=True)
+                    for result in (slow, queued):
+                        wait_until(result.done)
+                        with pytest.raises(WorkerGroupFuncExecutionError):
+                            result.wait()
+                    assert group.identity().wait() == [(0, 1, 2), (2, 2, 2)]
+                else:
+                    release.touch()
+                    wait_until(slow.done)
+                    assert slow.wait() == [3]
+                    assert queued.wait() == [(1, 3, 3)]
+                    assert group.identity().wait() == [(0, 1, 3), (1, 3, 3), (2, 2, 3)]
+                fatal.assert_not_called()
+            finally:
+                release.touch()
+                group.shutdown()
+
+    @pytest.mark.placement
+    @pytest.mark.parametrize("stall", ["ready", "refresh", "command", "unregister"])
+    def test_shutdown_cancels_stalled_relaunch(self, cluster: Cluster, tmp_path, stall):
+        """Shutdown cancels both the readiness wait and the following membership RPC."""
+        waiting = tmp_path / "relaunch"
+
+        class StallOnRejoin(Worker):
+            def _is_ready(self):
+                if stall in ("ready", "unregister") and self.generation > 1:
+                    waiting.touch()
+                    time.sleep(30)
+                return super()._is_ready()
+
+            def update_state(self, world_size):
+                if stall == "command" and self.generation > 1:
+                    waiting.touch()
+                    time.sleep(30)
+                return super().update_state(world_size)
+
+            def disconnect(self):
+                raise ConnectionError("injected disconnect")
+
+        group = StallOnRejoin.create_group().launch(
+            cluster,
+            NodePlacementStrategy([0]),
+            name=f"stalled_relaunch_{stall}",
+            max_restarts=-1,
+            max_func_retries=-1,
+            failover=False,
+        )
+
+        @ray.remote(num_cpus=0)
+        def stalled_ranks(name):
+            waiting.touch()
+            time.sleep(30)
+            return [0]
+
+        @ray.remote(num_cpus=0)
+        def stalled_unregister(*args, **kwargs):
+            time.sleep(30)
+
+        manager = WorkerManager.get_proxy()._manager
+        read_ranks = stalled_ranks if stall == "refresh" else manager.get_group_ranks
+        with patch.object(manager, "get_group_ranks", read_ranks):
+            try:
+                group.disconnect()
+                deadline = time.monotonic() + 45
+                while not waiting.exists():
+                    assert time.monotonic() < deadline, "Replacement did not start"
+                    time.sleep(0.05)
+            finally:
+                start = time.monotonic()
+                unregister = (
+                    stalled_unregister
+                    if stall == "unregister"
+                    else manager.unregister_worker
+                )
+                with patch.object(manager, "unregister_worker", unregister):
+                    group.shutdown()
+        assert time.monotonic() - start < 15
 
     def test_shutdown_worker_waits_for_actor_death(self):
         worker_group = object.__new__(WorkerGroup)

@@ -1631,19 +1631,8 @@ class TestSchedulerRuntimeVerification:
                 monkeypatch.setenv(TRACE_PATH_ENV, self.trace_path)
                 self.spec = SchedulerSpec()
 
-                self.wg = object.__new__(WorkerGroup)
+                self.wg = WorkerGroup(Worker, (), {})
                 self.wg._worker_group_name = f"ar_grp_{trial[0]}"
-                self.wg._cluster = None
-                self.wg._membership_lock = threading.RLock()
-                self.wg._lifecycle_lock = threading.RLock()
-                self.wg._inflight_results_lock = threading.RLock()
-                self.wg._recovery_state_lock = threading.Lock()
-                self.wg._inflight_results = {}
-                self.wg._active_recovery_ranks = set()
-                self.wg._pending_recovery_ranks = set()
-                self.wg._cancelled_recovery_ranks = set()
-                self.wg._is_shut_down = False
-                self.wg._is_owner = True
                 self.wg._workers = [
                     WorkerGroup.WorkerRank(rank=r, worker=f"actor-r{r}-v0")
                     for r in range(3)
@@ -4253,19 +4242,9 @@ class TestSchedulerRuntimeVerification:
         trace_path = str(tmp_path / "ar6_lifecycle_lock.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
 
-        wg = object.__new__(WorkerGroup)
+        wg = WorkerGroup(Worker, (), {})
         wg._worker_group_name = "ar6_toctou_grp"
-        wg._cluster = None
-        wg._is_owner = True
-        wg._membership_lock = threading.RLock()
-        wg._lifecycle_lock = threading.RLock()
-        wg._inflight_results_lock = threading.RLock()
-        wg._recovery_state_lock = threading.Lock()
-        wg._inflight_results = {}
-        wg._active_recovery_ranks = set()
         wg._pending_recovery_ranks = {0}
-        wg._cancelled_recovery_ranks = set()
-        wg._is_shut_down = False
         wg._workers = [WorkerGroup.WorkerRank(rank=0, worker="actor-v0")]
 
         res = object.__new__(WorkerGroupFuncResult)
@@ -4577,12 +4556,9 @@ class TestSchedulerRuntimeVerification:
         scale_down_actors: list[object] = []
         relaunch_count = [0]
 
-        def _fake_scale_down_impl(ranks, force=False, clear_auto_recovery=True):
-            del force, clear_auto_recovery
-            for w in list(wg2._workers):
-                if w.rank in ranks:
-                    scale_down_actors.append(w.worker)
-            wg2._workers = [w for w in wg2._workers if w.rank not in ranks]
+        def _record_shutdown(worker, force, clear_auto_recovery):
+            assert force and not clear_auto_recovery
+            scale_down_actors.append(worker.worker)
 
         def _fake_recover_failed_workers(ranks):
             with wg2._membership_lock:
@@ -4595,7 +4571,7 @@ class TestSchedulerRuntimeVerification:
                 wg2._workers = [WorkerGroup.WorkerRank(new_actor, 0)]
                 return list(ranks)
 
-        wg2._scale_down_impl = _fake_scale_down_impl
+        wg2._shutdown_worker = _record_shutdown
         wg2._recover_failed_workers = _fake_recover_failed_workers
 
         # Add a second inflight dummy result AFTER Call1 is registered so wave 1's
@@ -4964,6 +4940,7 @@ class TestSchedulerRuntimeVerification:
         res_ex._worker_group = wg_ex
         res_ex._call_id = "call-ar3-guard"
         res_ex._target_ranks = [0]
+        res_ex._wait_done = False
         res_ex._max_restarts = 1
         res_ex._max_func_retries = 1
         res_ex._restart_counts = {0: 1}
@@ -5082,6 +5059,7 @@ class TestSchedulerRuntimeVerification:
         res_term._worker_group = wg_ex
         res_term._call_id = "call-ar3-mid-replay"
         res_term._target_ranks = [0]
+        res_term._wait_done = False
         res_term._max_restarts = 2
         res_term._max_func_retries = 2
         res_term._restart_counts = {0: 1}
@@ -5112,6 +5090,7 @@ class TestSchedulerRuntimeVerification:
         res_wait_only._worker_group = wg_ex
         res_wait_only._call_id = "call-ar3-wait-only-cancel"
         res_wait_only._target_ranks = [0]
+        res_wait_only._wait_done = False
         res_wait_only._max_restarts = 2
         res_wait_only._max_func_retries = 2
         res_wait_only._restart_counts = {0: 0}
@@ -7218,20 +7197,13 @@ class TestSchedulerRuntimeVerification:
         )
         try:
             Path(delay_file).write_text("hold", encoding="utf-8")
-            orig_uid0 = wg._workers[0].unique_id
             res = wg.crash_if_first(marker_file)
 
-            # Wait until rank 0's replacement is in _workers & _recovering_ranks
-            # but still paused before registering in WorkerManager.
+            # Rank 0 stays reserved but unpublished while registration is gated.
             deadline = time.monotonic() + 15.0
             while time.monotonic() < deadline:
-                with wg._membership_lock:
-                    uid_by_rank = {w.rank: w.unique_id for w in wg._workers}
-                if (
-                    0 in wg._snapshot_active_recovery_ranks()
-                    and 0 in uid_by_rank
-                    and uid_by_rank[0] != orig_uid0
-                ):
+                if 0 in wg._snapshot_active_recovery_ranks():
+                    assert 0 not in wg._active_ranks()
                     break
                 time.sleep(0.05)
             else:

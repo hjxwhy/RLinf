@@ -29,6 +29,7 @@ import signal
 import tempfile
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from unittest import mock
 
@@ -62,8 +63,14 @@ from rlinf.scheduler import (
     WorkerAddress,
 )
 from rlinf.scheduler.connection import ConnectionWorkQueue
-from rlinf.scheduler.worker.worker import _TrackedRLock
+from rlinf.scheduler.worker.worker import (
+    WorkerCMD,
+    WorkerCMDResponse,
+    WorkerCMDType,
+    _TrackedRLock,
+)
 from rlinf.scheduler.worker.worker_group import (
+    ErrorPolicy,
     WorkerGroupFunc,
     WorkerGroupFuncExecutionError,
     WorkerGroupFuncResult,
@@ -1565,6 +1572,250 @@ class TestWorkerGroupAutoRecoveryIntegration:
     def _results_by_rank(results):
         return {result["rank"]: result for result in results}
 
+    @staticmethod
+    def _wait_until(condition):
+        deadline = time.monotonic() + 30
+        while not condition():
+            assert time.monotonic() < deadline, "Recovery did not settle within 30s"
+            time.sleep(0.01)
+
+    @pytest.mark.placement
+    @pytest.mark.parametrize(
+        "rollback,late_error", [(False, True), (True, True), (True, False)]
+    )
+    def test_membership_precedes_sibling_result(self, cluster, rollback, late_error):
+        """Membership can see a dead sibling before Ray delivers its last result."""
+        import ray
+
+        from rlinf.scheduler.manager import WorkerManager
+
+        class Probe(Worker):
+            def _is_ready(self):
+                if rollback and self._rank == 1 and self.generation == 2:
+                    raise ConnectionError("rejoin failed")
+                return super()._is_ready()
+
+            def run_once(self, fail):
+                if fail and self.generation == 1:
+                    raise ConnectionError("disconnected")
+                return self.generation
+
+            def membership(self):
+                return self._rank, self._world_size
+
+        name = f"late_sibling_{rollback}_{late_error}"
+        group = Probe.create_group().launch(
+            cluster,
+            NodePlacementStrategy([0, 0, 0]),
+            name=name,
+            max_restarts=1,
+            max_func_retries=2,
+            failover=False,
+        )
+        manager = WorkerManager.get_proxy()
+        sibling = WorkerAddress(name, 2)
+        release = threading.Event()
+        wait = WorkerGroupFuncResult._wait_for_results
+
+        def delayed_wait(call):
+            release.wait(60)
+            wait(call)
+
+        try:
+            with mock.patch.object(
+                WorkerGroupFuncResult, "_wait_for_results", delayed_wait
+            ):
+                delayed = group.execute_on(2).run_once(late_error)
+            ref = delayed._remote_results_by_rank[2]
+            assert ray.wait([ref], timeout=10)[0] == [ref]
+            ray.kill(group._rank_to_worker()[2])
+            manager.unregister_worker(sibling, clear_auto_recovery=False)
+            first = group.execute_on(1).run_once(True)
+            assert first._done_event.wait(30)
+            if rollback:
+                with pytest.raises(WorkerGroupFuncExecutionError):
+                    first.wait()
+            else:
+                assert first.wait() == [2]
+            self._wait_until(lambda: not group._snapshot_active_recovery_ranks())
+            survivors = [0] if rollback else [0, 1]
+            assert group._active_ranks() == survivors
+            assert group.execute_on(0).membership().wait() == [(0, len(survivors))]
+            assert manager.get_worker_info(sibling).auto_recovery
+            assert group._snapshot_pending_recovery_ranks() == {2}
+            release.set()
+            assert delayed._done_event.wait(30)
+            assert delayed.wait() == ([2] if late_error else [1])
+            ranks = [*survivors, 2] if late_error else survivors
+            assert group.membership().wait() == [(r, len(ranks)) for r in ranks]
+            assert not group._snapshot_pending_recovery_ranks()
+            assert manager.get_worker_info(sibling).auto_recovery == late_error
+        finally:
+            release.set()
+            group.shutdown()
+
+    @pytest.mark.placement
+    def test_shutdown_during_replacement_startup(self, cluster):
+        """A registered replacement still belongs to its recovery thread."""
+        from rlinf.scheduler.manager import WorkerManager
+
+        class Probe(Worker):
+            def disconnect(self):
+                raise ConnectionError("disconnected")
+
+        name = "shutdown_during_startup"
+        group = Probe.create_group().launch(
+            cluster,
+            NodePlacementStrategy([0]),
+            name=name,
+            max_restarts=-1,
+            max_func_retries=-1,
+            failover=False,
+        )
+        manager = WorkerManager.get_proxy()
+        ready = threading.Event()
+        release = threading.Event()
+        wait = group._wait_for_worker_up
+
+        def pause_after_registration(**kwargs):
+            wait(**kwargs)
+            ready.set()
+            assert release.wait(30)
+
+        try:
+            with (
+                mock.patch.object(
+                    group, "_wait_for_worker_up", pause_after_registration
+                ),
+                mock.patch.object(group, "SHUTDOWN_RPC_TIMEOUT_S", 0.05),
+            ):
+                call = group.disconnect()
+                assert ready.wait(20)
+                assert manager.get_group_ranks(name) == [0]
+                for _ in range(2):
+                    with pytest.raises(TimeoutError):
+                        group.shutdown()
+        finally:
+            release.set()
+            group.shutdown()
+        assert call._done_event.wait(5)
+        assert manager.get_group_ranks(name) == []
+        assert not group._snapshot_active_recovery_ranks()
+        assert not group._retiring_workers
+
+    @pytest.mark.placement
+    def test_new_eviction_before_replay_does_not_spend_restart(self, cluster):
+        """A delayed generation-one error races generation two's eviction."""
+
+        class Probe(Worker):
+            def fail_generation(self, generation):
+                if self.generation == generation:
+                    raise ConnectionError("disconnected")
+                return self.generation
+
+        group = Probe.create_group().launch(
+            cluster,
+            NodePlacementStrategy([0]),
+            name="late_eviction",
+            max_restarts=1,
+            max_func_retries=3,
+            failover=False,
+        )
+        release = threading.Event()
+        entered = threading.Event()
+        resume = threading.Event()
+        wait = WorkerGroupFuncResult._wait_for_results
+        recover = group._recover_inflight_ranks
+
+        def delayed_wait(call):
+            release.wait(60)
+            wait(call)
+
+        def pause_before_recovery(ranks):
+            entered.set()
+            resume.wait(30)
+            return recover(ranks)
+
+        try:
+            with mock.patch.object(
+                WorkerGroupFuncResult, "_wait_for_results", delayed_wait
+            ):
+                delayed = group.fail_generation(1)
+            assert group.fail_generation(1).wait() == [2]
+            self._wait_until(lambda: not group._snapshot_active_recovery_ranks())
+            with mock.patch.object(
+                group, "_recover_inflight_ranks", pause_before_recovery
+            ):
+                release.set()
+                assert entered.wait(10)
+                current = group.fail_generation(2)
+                self._wait_until(lambda: not group._active_ranks())
+                resume.set()
+                for call in (delayed, current):
+                    assert call._done_event.wait(30)
+                    assert call.wait() == [3]
+                    assert call._restart_counts == {0: 1}
+        finally:
+            release.set()
+            resume.set()
+            group.shutdown()
+
+    @pytest.mark.placement
+    def test_slow_eviction_and_failed_replay_submission(self, cluster):
+        """A stalled, rejected kill and one unserializable RPC must not stall peers."""
+        import ray
+
+        class Probe(Worker):
+            def disconnect(self):
+                if self.generation == 1:
+                    raise ConnectionError("Injected disconnect")
+                return self.generation
+
+            def echo(self, payload):
+                return payload
+
+        group = Probe.create_group().launch(
+            cluster,
+            NodePlacementStrategy([0, 0, 0]),
+            name="slow_eviction",
+            max_restarts=-1,
+            max_func_retries=-1,
+            failover=False,
+        )
+        entered = threading.Event()
+        release = threading.Event()
+        kill = ray.kill
+        old = group._rank_to_worker()[1]
+
+        def stall_first(actor):
+            if actor == old and not entered.is_set():
+                entered.set()
+                assert release.wait(40)
+                raise RuntimeError("Injected kill failure before Ray received it")
+            kill(actor)
+
+        with mock.patch.object(ray, "kill", stall_first):
+            try:
+                first = group.execute_on(1).disconnect()
+                assert entered.wait(10)
+                bad = group.execute_on(1).echo(threading.Lock())
+                good = group.execute_on(1).echo("ok")
+                peer = group.execute_on(2).disconnect()
+                assert peer._done_event.wait(25)
+                assert peer.wait() == [2]
+                assert not first.done()
+                release.set()
+                for call in (first, bad, good):
+                    assert call._done_event.wait(25)
+                with pytest.raises(WorkerGroupFuncExecutionError) as exc:
+                    bad.wait()
+                assert isinstance(exc.value.last_exceptions[1], TypeError)
+                assert first.wait() == [2]
+                assert good.wait() == ["ok"]
+            finally:
+                release.set()
+                group.shutdown()
+
     def test_auto_recovery_replays_failed_worker_with_real_workers(
         self, cluster: Cluster
     ):
@@ -1781,6 +2032,9 @@ class TestWorkerGroupScaleUpRankAssignment:
             "rlinf.scheduler.manager.WorkerManager.get_proxy",
             return_value=worker_manager,
         ):
+            group._retiring_workers[0] = group.WorkerRank(worker=mock.Mock(), rank=0)
+            assert group._resolve_scale_up_ranks(1) == [2]
+            group._retiring_workers.clear()
             assert group._resolve_scale_up_ranks(1) == [0]
 
     def test_scale_up_appends_when_no_dead_ranks_exist(self):
@@ -1914,6 +2168,485 @@ class TestWorkerGroupAutoRecovery:
         ]
         return group
 
+    def test_shutdown_during_dispatch_cancels_late_registration(self):
+        """Cancel the pending rank when dispatch registers after the shutdown snapshot."""
+        group = self._make_group()
+        group._max_restarts = group._max_func_retries = -1
+        group._workers = group._workers[:1]
+        group._pending_recovery_ranks.add(1)
+        register = group._register_inflight_result
+
+        def shutdown_before_register(handle):
+            group.shutdown()
+            register(handle)
+
+        with (
+            mock.patch.object(
+                group, "_register_inflight_result", shutdown_before_register
+            ),
+            mock.patch("ray.is_initialized", return_value=False),
+            mock.patch("ray.wait", side_effect=lambda refs, **kw: (refs, [])),
+            mock.patch("ray.get", return_value="ok"),
+        ):
+            call = WorkerGroupFunc(group, "do_work")()
+            assert call._done_event.wait(2)
+            with pytest.raises(WorkerGroupFuncExecutionError) as exc:
+                call.wait()
+            assert exc.value.failed_ranks == [1]
+
+    def test_dispatch_rejected_as_soon_as_shutdown_starts(self):
+        group = self._make_group()
+        submit = group._workers[0].worker.do_work.remote
+        call = WorkerGroupFunc(group, "do_work")
+
+        # Shutdown has taken its snapshot but still owns the published actors.
+        def during_shutdown():
+            with pytest.raises(RuntimeError, match="after shutdown"):
+                call()
+            return set()
+
+        with (
+            mock.patch.object(
+                group, "_snapshot_active_recovery_ranks", during_shutdown
+            ),
+            mock.patch("ray.is_initialized", return_value=False),
+        ):
+            group.shutdown()
+        with pytest.raises(RuntimeError, match="after shutdown"):
+            call()
+        submit.assert_not_called()
+
+    def test_recovery_checks_name_release_even_after_cleanup_deadline(self):
+        group = self._make_group()
+        with (
+            mock.patch.object(group, "_unregister_worker"),
+            mock.patch("ray.kill"),
+            mock.patch("ray.is_initialized", return_value=True),
+            mock.patch("ray.get_actor", side_effect=ValueError("released")) as lookup,
+            mock.patch.object(Worker, "check_worker_alive") as dashboard,
+            mock.patch("rlinf.scheduler.worker.worker_group.time") as clock,
+        ):
+            clock.monotonic.side_effect = [0, group._RECOVERY_CLEANUP_TIMEOUT_S + 1]
+            group._shutdown_worker(
+                group._workers[0], force=True, clear_auto_recovery=False
+            )
+            lookup.assert_called_once()
+            dashboard.assert_not_called()
+
+    def test_late_rollback_keeps_ownership_after_shutdown_snapshot(self):
+        group = self._make_group()
+        candidate = group._workers.pop(0)
+        group._cluster = mock.Mock()
+        group._placements_by_rank = {0: mock.Mock(cluster_node_rank=0)}
+
+        def fail_after_shutdown(placements, *, staged):
+            staged.append(candidate)
+            group.shutdown()
+            raise TimeoutError("late startup failure")
+
+        with (
+            mock.patch("ray.is_initialized", return_value=False),
+            mock.patch.object(
+                group, "_create_workers_from_placements", fail_after_shutdown
+            ),
+            mock.patch.object(
+                group, "_shutdown_worker", side_effect=[TimeoutError(), None]
+            ) as retire,
+        ):
+            assert group._recover_failed_workers([0]) == []
+            assert [call.args[0] for call in retire.call_args_list] == [
+                candidate,
+                candidate,
+            ]
+            assert not group._retiring_workers
+
+    def test_shutdown_claims_worker_after_retirement_timeout(self):
+        group = self._make_group()
+        retired = group._workers.pop()
+        group._retiring_workers[retired.rank] = retired
+        attempts = []
+
+        def retire(worker, **kwargs):
+            attempts.append(worker)
+            if len(attempts) <= 3:
+                raise TimeoutError("name reserved")
+
+        with (
+            mock.patch.object(group, "_shutdown_worker", retire),
+            mock.patch.object(group, "_shutdown_workers", return_value=[]) as release,
+            mock.patch("ray.is_initialized", return_value=True),
+        ):
+            # Cancellation arrives before the recovery thread's first GCS poll.
+            group._is_shut_down = True
+            group._retire_worker(retired)
+            assert attempts == [retired, retired]
+            assert group._retiring_workers == {retired.rank: retired}
+            group.shutdown()
+            group.shutdown()
+            release.assert_called_once()
+            assert retired in release.call_args.args[0]
+            assert not group._retiring_workers
+
+    def test_channel_recovery_revisits_reserved_name_after_other_rank(self):
+        from rlinf.scheduler import Channel
+        from rlinf.scheduler.manager import WorkerManager
+
+        group = self._make_group()
+        group._cluster = mock.Mock()
+        group._placements_by_rank = {
+            r: mock.Mock(rank=r, cluster_node_rank=r) for r in (0, 1)
+        }
+        group._workers.clear()
+        channel = Channel()
+        channel._initialize(group._worker_group_name, group, None, None)
+        first = group.WorkerRank(mock.Mock(), 0)
+        attempts = []
+
+        def launch(placements, *, staged):
+            rank = placements[0].rank
+            attempts.append(rank)
+            staged.append(
+                first if len(attempts) == 1 else group.WorkerRank(mock.Mock(), rank)
+            )
+
+        with (
+            mock.patch.object(group, "_create_workers_from_placements", launch),
+            mock.patch.object(
+                group, "_shutdown_worker", side_effect=[TimeoutError(), None]
+            ) as retire,
+            mock.patch.object(group, "_wait_for_worker_up"),
+            mock.patch.object(
+                group,
+                "_refresh_live_workers_state",
+                side_effect=lambda joining: group._workers.append(joining),
+            ),
+            mock.patch.object(group, "_refresh_survivors_after_unrecovered"),
+            mock.patch.object(WorkerManager, "get_proxy"),
+            mock.patch("ray.get", side_effect=[ConnectionError(), True, True]),
+            mock.patch("ray.is_initialized", return_value=False),
+        ):
+            channel._recover_channel_rank(0)
+            channel._recover_channel_rank(1)
+            assert group._active_ranks() == [1]
+            assert retire.call_count == 1
+            channel._recover_channel_rank(0)
+            assert attempts == [0, 1, 0]
+            assert sorted(group._active_ranks()) == [0, 1]
+            assert [call.args[0] for call in retire.call_args_list] == [first, first]
+            group.shutdown()
+
+    @pytest.mark.parametrize("missing", [True, False])
+    def test_prune_preserves_results_on_refresh_failure(self, missing):
+        from rlinf.scheduler.manager import WorkerManager
+
+        group = self._make_group()
+        group._cluster = mock.Mock()
+        group.other = WorkerGroupFunc(group, "other")
+        bad = group._workers[0].worker.other.remote.return_value
+        reply = WorkerCMDResponse("cmd", "1", 1, "update_state", False, transient=True)
+
+        def get(ref):
+            if ref is bad:
+                raise ValueError("failed rank")
+            return "healthy"
+
+        with (
+            mock.patch.object(WorkerManager, "get_proxy") as manager,
+            mock.patch.object(group, "_shutdown_worker"),
+            mock.patch.object(
+                group, "_dispatch_update_state", return_value=[] if missing else [reply]
+            ),
+            mock.patch("ray.is_initialized", return_value=False),
+            mock.patch("ray.wait", side_effect=lambda refs, **kw: (refs[:1], refs[1:])),
+            mock.patch("ray.get", side_effect=get),
+        ):
+            manager.return_value.get_group_ranks.return_value = [1]
+            assert group.on_error(ErrorPolicy.PRUNE).other().wait() == [None, "healthy"]
+            assert group._active_ranks() == [1]
+            group.shutdown()
+
+    @pytest.mark.parametrize("failure", ["timeout", "connect", "actor", "bug"])
+    def test_update_state_preserves_command_failure_kind(self, failure):
+        from ray.exceptions import RayActorError, RayTaskError
+
+        from rlinf.scheduler.manager import WorkerManager
+
+        errors = {
+            "timeout": TimeoutError("slow manager"),
+            "connect": RayTaskError(
+                "update",
+                "trace",
+                ConnectionError("lost"),
+                ip="127.0.0.1",
+                proctitle="test",
+            ),
+            "actor": RayActorError(),
+            "bug": TypeError("invalid state"),
+        }
+        worker = object.__new__(Worker)
+        worker._cmd_dispatcher_stop_event = threading.Event()
+        worker._worker_address = WorkerAddress("auto_recovery_group", 1)
+        worker._rank = 1
+        worker._self_cmd_queue = deque(
+            [
+                WorkerCMD("cmd", "update_state", kwargs={"world_size": 2}),
+                WorkerCMD("stop", type=WorkerCMDType.SHUTDOWN),
+            ]
+        )
+        worker._cmd_manager = mock.Mock()
+        worker._worker_manager = mock.Mock()
+        worker._worker_manager.update_worker_info.side_effect = errors[failure]
+        worker._worker_info = None
+        worker._setup_accelerator_info = mock.Mock()
+        worker._setup_master_address_and_port = mock.Mock()
+        worker._setup_worker_info = mock.Mock()
+        with mock.patch.dict(os.environ):
+            worker._run_cmd_dispatcher()
+        reply = worker._cmd_manager.put_response.call_args.args[1]
+        assert not reply.success and not reply.target_lost
+        assert type(errors[failure]).__name__ in reply.error
+
+        group = self._make_group()
+        group._cluster = mock.Mock()
+        joining = group._workers.pop(0)
+        ack = WorkerCMDResponse("cmd", "0", 0, "update_state", True)
+        with (
+            mock.patch.object(WorkerManager, "get_proxy") as manager,
+            mock.patch.object(
+                group, "_dispatch_update_state", return_value=[ack, reply]
+            ),
+        ):
+            manager.return_value.get_group_ranks.return_value = [0, 1]
+            with pytest.raises(RuntimeError if failure == "bug" else ConnectionError):
+                group._refresh_live_workers_state(joining=joining)
+            assert group._active_ranks() == [1]
+
+    def test_shutdown_retries_only_unreleased_actors(self):
+        group = self._make_group()
+        retired = group._workers.pop()
+        group._retiring_workers[1] = retired
+        name = WorkerAddress(group._worker_group_name, 1).get_name()
+        reserved = {name}
+        attempts = []
+
+        def kill_actor(actor):
+            attempts.append(actor)
+            if actor is retired.worker:
+                if attempts.count(actor) == 1:
+                    raise RuntimeError("kill rejected")
+                reserved.remove(name)
+
+        def lookup(actor_name, namespace):
+            if actor_name in reserved:
+                return retired.worker
+            raise ValueError("released")
+
+        with (
+            mock.patch("ray.is_initialized", return_value=True),
+            mock.patch("ray.get", return_value=None),
+            mock.patch("ray.wait", side_effect=lambda refs, **kw: (refs, [])),
+            mock.patch("ray.kill", kill_actor),
+            mock.patch("ray.get_actor", side_effect=lookup),
+            mock.patch.object(group, "_unregister_worker"),
+            mock.patch.object(Worker, "check_worker_alive", return_value=False),
+            mock.patch("rlinf.scheduler.worker.worker_group.time") as clock,
+        ):
+            clock.monotonic.side_effect = iter(range(0, 2000, 40))
+            with pytest.raises(TimeoutError, match=name):
+                group.shutdown()
+            assert group._retiring_workers == {1: retired}
+            group.shutdown()
+            group.shutdown()
+            assert not group._retiring_workers
+            assert len(attempts) == 3
+            assert attempts[-1] is retired.worker
+
+    @pytest.mark.parametrize("budget", [1, 2])
+    def test_actor_lost_at_replay_submission(self, budget):
+        from ray.exceptions import RayActorError
+
+        group = self._make_group()
+        group._group_size = 2
+        failed = group._workers[0]
+        failed.worker.do_work.remote.side_effect = RayActorError()
+        replacement = group.WorkerRank(worker=mock.Mock(), rank=0)
+        refreshed = threading.Event()
+
+        def recover(ranks):
+            if 0 not in group._active_ranks():
+                group._workers.append(replacement)
+            return ranks
+
+        with (
+            mock.patch.object(group, "_shutdown_worker") as retire,
+            mock.patch.object(group, "_recover_failed_workers", recover),
+            mock.patch.object(group, "_clear_dead_ranks_auto_recovery") as clear,
+            mock.patch.object(
+                group,
+                "_refresh_survivors_after_unrecovered",
+                lambda ranks: refreshed.set(),
+            ),
+            mock.patch("ray.wait", side_effect=lambda refs, **kw: (refs, [])),
+            mock.patch("ray.get", return_value="ok"),
+        ):
+            call = WorkerGroupFuncResult(
+                group, {}, "do_work", "EchoWorker", [0], (), {}, 1, budget, False
+            )
+            assert call._done_event.wait(3)
+            if budget == 1:
+                with pytest.raises(WorkerGroupFuncExecutionError) as exc:
+                    call.wait()
+                assert isinstance(exc.value.last_exceptions[0], RayActorError)
+                assert refreshed.wait(2)
+                clear.assert_called_once_with([0])
+                assert group._active_ranks() == [1]
+                replacement.worker.do_work.remote.assert_not_called()
+            else:
+                assert call.wait() == ["ok"]
+                replacement.worker.do_work.remote.assert_called_once()
+            retire.assert_called_once_with(
+                failed, force=True, clear_auto_recovery=False
+            )
+            failed.worker.do_work.remote.assert_called_once()
+
+    @pytest.mark.parametrize("budget", [1, 2, -1])
+    def test_transient_submission_failure_uses_replay_budget(self, budget):
+        group = self._make_group()
+        group._retry_exceptions = (ConnectionError,)
+        candidate = group._workers.pop(0)
+        submit = candidate.worker.do_work.remote
+        submit.side_effect = [ConnectionError("rejected"), object()]
+
+        def recover(ranks):
+            if 0 not in group._active_ranks():
+                group._workers.append(candidate)
+            return ranks
+
+        with (
+            mock.patch.object(group, "_recover_failed_workers", recover),
+            mock.patch.object(
+                WorkerGroupFuncResult, "AUTO_RECOVERY_RETRY_INTERVAL_S", 0.01
+            ),
+            mock.patch("ray.wait", side_effect=lambda refs, **kw: (refs, [])),
+            mock.patch("ray.get", return_value="ok"),
+        ):
+            call = WorkerGroupFuncResult(
+                group, {}, "do_work", "EchoWorker", [0], (), {}, 1, budget, False
+            )
+            assert call._done_event.wait(2)
+            if budget == 1:
+                with pytest.raises(WorkerGroupFuncExecutionError) as exc:
+                    call.wait()
+                assert isinstance(exc.value.last_exceptions[0], ConnectionError)
+                assert exc.value.func_retry_counts == {0: 1}
+            else:
+                assert call.wait() == ["ok"]
+                assert submit.call_count == 2
+                assert call._restart_counts == {0: 1}
+
+    @pytest.mark.parametrize(
+        "missing,dead,rollback",
+        [(1, True, False), (1, False, False), (2, True, False), (1, True, True)],
+    )
+    def test_partial_membership_reply_during_rejoin(self, missing, dead, rollback):
+        """Retry a partial update only after membership shrinks."""
+        from rlinf.scheduler.manager import WorkerManager
+        from rlinf.scheduler.manager.manager import ManagerProxy
+        from rlinf.scheduler.worker.worker import WorkerCMDResponse
+
+        group = self._make_group()
+        group._cluster = mock.Mock()
+        candidate = group.WorkerRank(worker=mock.Mock(), rank=2)
+        alive = {0, 1} if rollback else {0, 1, 2}
+        sizes = []
+
+        def dispatch(workers, world_size):
+            sizes.append(world_size)
+            # Waiting for the missing response consumed the first RPC deadline.
+            clock.monotonic.return_value = Cluster.MANAGER_CALL_TIMEOUT_S + 1
+            if dead:
+                alive.discard(missing)
+            return [
+                WorkerCMDResponse("id", str(w.rank), w.rank, "update_state", True)
+                for w in workers
+                if w.rank != missing
+            ]
+
+        with (
+            mock.patch("rlinf.scheduler.worker.worker_group.time") as clock,
+            mock.patch.object(WorkerManager, "get_proxy") as manager,
+            mock.patch("ray.get", return_value=alive),
+            mock.patch.object(group, "_dispatch_update_state", dispatch),
+            mock.patch.object(group, "_trigger_recovery") as recover,
+        ):
+            clock.monotonic.return_value = 0
+            # Exercise the proxy's deadline check on the second membership read.
+            manager.return_value.get_group_ranks.side_effect = lambda name: (
+                ManagerProxy._invoke(mock.Mock(), (name,), {}, None)
+            )
+            if rollback:
+                group._refresh_survivors_after_unrecovered([candidate.rank])
+                assert sizes == [2, 1]
+                assert group._world_size == 1
+                assert group._active_ranks() == [0]
+                recover.assert_called_once_with(1)
+            elif dead and missing != candidate.rank:
+                group._refresh_live_workers_state(joining=candidate)
+                assert sizes == [3, 2]
+                assert group._world_size == 2
+                assert group._active_ranks() == [0, 2]
+                assert group._rank_to_worker()[2] is candidate.worker
+                recover.assert_called_once_with(1)
+            else:
+                with pytest.raises(TimeoutError):
+                    group._refresh_live_workers_state(joining=candidate)
+                assert sizes == [3]
+                assert candidate not in group._workers
+
+    @pytest.mark.parametrize(
+        "first_missing,last_dead", [({1}, True), ({1}, False), ({1, 2}, True)]
+    )
+    def test_staggered_departures_during_rollback(self, first_missing, last_dead):
+        """Prune confirmed losses even when a live sibling misses its reply."""
+        from rlinf.scheduler.manager import WorkerManager
+        from rlinf.scheduler.worker.worker import WorkerCMDResponse
+
+        group = self._make_group()
+        group._cluster = mock.Mock()
+        group._workers.append(group.WorkerRank(worker=mock.Mock(), rank=2))
+        group._world_size = group._group_size = 4
+        alive = {0, 1, 2}
+        updates = []
+
+        def dispatch(workers, world_size):
+            updates.append(([w.rank for w in workers], world_size))
+            if len(updates) == 1:
+                alive.remove(1)
+            elif len(updates) == 2 and last_dead:
+                alive.remove(2)
+            missing = first_missing if len(updates) == 1 else {2}
+            return [
+                WorkerCMDResponse("id", str(w.rank), w.rank, "update_state", True)
+                for w in workers
+                if w.rank not in missing
+            ]
+
+        with (
+            mock.patch.object(WorkerManager, "get_proxy") as manager,
+            mock.patch.object(group, "_dispatch_update_state", dispatch),
+            mock.patch.object(group, "_trigger_recovery") as recover,
+        ):
+            manager.return_value.get_group_ranks.return_value = alive
+            group._refresh_survivors_after_unrecovered([3])
+            assert group._active_ranks() == sorted(alive)
+            assert group._snapshot_pending_recovery_ranks() == {1, 2} - alive
+            assert recover.call_count == 3 - len(alive)
+            expected = [([0, 1, 2], 3), ([0, 2], 2)]
+            if last_dead:
+                expected.append(([0], 1))
+                assert group._world_size == 1
+            assert updates == expected
+
     def test_auto_recovery_replays_failed_rank_before_wait(self):
         group = self._make_group()
         failed_ref = object()
@@ -1922,14 +2655,6 @@ class TestWorkerGroupAutoRecovery:
         recovered_worker = mock.Mock()
         recovered_worker.do_work.remote.return_value = replay_ref
         recovery_calls: list[list[int]] = []
-
-        def scale_down_if_active(
-            ranks, force=False, expected_workers=None, clear_auto_recovery=True
-        ):
-            group._workers = [
-                worker for worker in group._workers if worker.rank not in ranks
-            ]
-            return list(ranks)
 
         def recover_failed_workers(ranks):
             recovery_calls.append(list(ranks))
@@ -1941,11 +2666,7 @@ class TestWorkerGroupAutoRecovery:
 
         with (
             mock.patch.object(Worker, "logger", mock.Mock()),
-            mock.patch.object(
-                group,
-                "_scale_down_if_active",
-                side_effect=scale_down_if_active,
-            ) as scale_down_mock,
+            mock.patch.object(group, "_shutdown_worker") as shutdown,
             mock.patch.object(
                 group,
                 "_recover_failed_workers",
@@ -1984,9 +2705,10 @@ class TestWorkerGroupAutoRecovery:
             )
             assert result.wait() == ["recovered-rank-0", "ok-rank-1"]
 
-        scale_down_mock.assert_called_once_with(
-            [0], force=True, clear_auto_recovery=False
+        shutdown.assert_called_once_with(
+            mock.ANY, force=True, clear_auto_recovery=False
         )
+        assert shutdown.call_args.args[0].rank == 0
         recover_mock.assert_called_once_with([0])
         assert recovery_calls == [[0]]
 
@@ -2216,21 +2938,9 @@ class TestWorkerGroupAutoRecovery:
         failed_ref = object()
         healthy_ref = object()
 
-        def scale_down_if_active(
-            ranks, force=False, expected_workers=None, clear_auto_recovery=True
-        ):
-            group._workers = [
-                worker for worker in group._workers if worker.rank not in ranks
-            ]
-            return list(ranks)
-
         with (
             mock.patch.object(Worker, "logger", mock.Mock()),
-            mock.patch.object(
-                group,
-                "_scale_down_if_active",
-                side_effect=scale_down_if_active,
-            ),
+            mock.patch.object(group, "_shutdown_worker"),
             mock.patch.object(
                 group,
                 "_recover_failed_workers",
@@ -2283,14 +2993,6 @@ class TestWorkerGroupAutoRecovery:
         recovered_worker = mock.Mock()
         recovered_worker.do_work.remote.return_value = replay_ref
 
-        def scale_down_if_active(
-            ranks, force=False, expected_workers=None, clear_auto_recovery=True
-        ):
-            group._workers = [
-                worker for worker in group._workers if worker.rank not in ranks
-            ]
-            return list(ranks)
-
         def recover_failed_workers(ranks):
             group._workers = [
                 group.WorkerRank(worker=recovered_worker, rank=0),
@@ -2300,11 +3002,7 @@ class TestWorkerGroupAutoRecovery:
 
         with (
             mock.patch.object(Worker, "logger", mock.Mock()),
-            mock.patch.object(
-                group,
-                "_scale_down_if_active",
-                side_effect=scale_down_if_active,
-            ),
+            mock.patch.object(group, "_shutdown_worker"),
             mock.patch.object(
                 group,
                 "_recover_failed_workers",
@@ -2360,14 +3058,6 @@ class TestWorkerGroupAutoRecovery:
         recovered_worker.do_work.remote.side_effect = [replay_ref_one, replay_ref_two]
         recovery_calls: list[list[int]] = []
 
-        def scale_down_if_active(
-            ranks, force=False, expected_workers=None, clear_auto_recovery=True
-        ):
-            group._workers = [
-                worker for worker in group._workers if worker.rank not in ranks
-            ]
-            return list(ranks)
-
         def recover_failed_workers(ranks):
             recovery_calls.append(list(ranks))
             group._workers = [
@@ -2378,11 +3068,7 @@ class TestWorkerGroupAutoRecovery:
 
         with (
             mock.patch.object(Worker, "logger", mock.Mock()),
-            mock.patch.object(
-                group,
-                "_scale_down_if_active",
-                side_effect=scale_down_if_active,
-            ),
+            mock.patch.object(group, "_shutdown_worker"),
             mock.patch.object(
                 group,
                 "_recover_failed_workers",
@@ -2471,7 +3157,10 @@ class TestWorkerGroupAutoRecovery:
                 for gate in gates.values():
                     gate.set()
 
-    def test_inflight_results_share_recovery_for_failed_rank(self):
+    @pytest.mark.parametrize("evicted_before_replay", [False, True])
+    def test_inflight_results_share_recovery_for_failed_rank(
+        self, evicted_before_replay
+    ):
         group = self._make_group()
         replay_ref_one = object()
         replay_ref_two = object()
@@ -2495,13 +3184,26 @@ class TestWorkerGroupAutoRecovery:
         }
         group._workers = []
 
+        def recover(ranks):
+            if not evicted_before_replay:
+                group._workers = [group.WorkerRank(worker=recovered_worker, rank=0)]
+            return ranks
+
         with mock.patch.object(
-            group, "_recover_failed_workers", return_value=[0]
+            group, "_recover_failed_workers", side_effect=recover
         ) as recover_mock:
             recovered = group._recover_inflight_ranks([0])
 
+        recover_mock.assert_called_once_with([0])
+        if evicted_before_replay:
+            assert not recovered
+            assert group._snapshot_pending_recovery_ranks() == {0}
+            result_one._schedule_replay_on_recovered_ranks.assert_not_called()
+            result_two._schedule_replay_on_recovered_ranks.assert_not_called()
+            return
+
         assert recovered is True
-        assert recover_mock.call_count <= 1
+        assert group._snapshot_pending_recovery_ranks() == set()
         result_one._begin_recovery_attempt.assert_called_once_with(
             [0], charge_restart=True
         )
@@ -2616,6 +3318,9 @@ class TestWorkerGroupAutoRecovery:
             )
             exhausted._ranks_waiting_for_replay = {0}
             exhausted._restart_counts[0] = 1  # the only restart is spent
+            exhausted._mark_ranks_terminal_if_exhausted([0])
+            assert 0 in exhausted._ranks_waiting_for_replay
+            group._workers.pop(0)
             exhausted._mark_ranks_terminal_if_exhausted([0])
             assert 0 not in exhausted._ranks_waiting_for_replay
             assert 0 in exhausted._terminal_ranks
