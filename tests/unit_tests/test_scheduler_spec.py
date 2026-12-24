@@ -2894,41 +2894,63 @@ class TestSchedulerRuntimeVerification:
         """Real Ray Channel auto-recovery preserves FIFO ordering and default fail-fast raises."""
         import ray
 
-        from rlinf.scheduler import Channel
+        def wait(work: AsyncChannelWork, operation: str) -> Any:
+            done = threading.Event()
+            work.add_done_callback(lambda _: done.set())
+            if not done.wait(timeout=30):
+                work.cancel()
+                pytest.fail(
+                    f"Timed out after 30s waiting for {operation}, trace {cluster_trace_path}"
+                )
+            return work.wait()
+
+        def warmup_and_kill(channel: Channel) -> None:
+            wait(channel.put("warm", key="k", async_op=True), "warmup put")
+            assert wait(channel.get(key="k", async_op=True), "warmup get") == "warm"
+
+            # Probe the old handle: its replacement can already own the same name.
+            actor = channel._get_channel_actor(0)
+            ray.kill(actor)
+            deadline = time.monotonic() + 10
+            while (remaining := deadline - time.monotonic()) > 0:
+                try:
+                    ray.get(actor.qsize.remote(key="k"), timeout=remaining)
+                except ray.exceptions.ActorDiedError:
+                    return
+                except ray.exceptions.GetTimeoutError:
+                    break
+                time.sleep(0.01)
+            pytest.fail(f"Old {channel.name} actor did not confirm death within 10s")
 
         start_idx = len(load_scheduler_trace(cluster_trace_path))
 
-        # 1. auto_recovery=True: SIGKILL channel worker, verify ordered puts recover cleanly.
+        # The old actor's queue is volatile. Only submit test items after it dies.
         ch_rec = Channel.create(
             name="rv_ch_recover", maxsize=0, distributed=False, auto_recovery=True
         )
         try:
-            ch_rec.put("warm", key="k")
-            assert ch_rec.get(key="k") == "warm"
-
-            actor_handle = ch_rec._get_channel_actor(0)
-            ray.kill(actor_handle)
+            warmup_and_kill(ch_rec)
 
             # Enqueue ordered async puts across crash + owner recovery.
             works = [ch_rec.put(f"item-{i}", key="k", async_op=True) for i in range(4)]
-            for w in works:
-                w.wait()
-            got = [ch_rec.get(key="k") for _ in range(4)]
+            for i, work in enumerate(works):
+                wait(work, f"put item-{i}")
+            got = [
+                wait(ch_rec.get(key="k", async_op=True), f"get item-{i}")
+                for i in range(4)
+            ]
             assert got == [f"item-{i}" for i in range(4)]
         finally:
             ch_rec.close()
 
-        # 2. auto_recovery=False (default): SIGKILL channel worker fails fast on put.
+        # With recovery disabled, the dead actor must surface on the next put.
         ch_ff = Channel.create(
             name="rv_ch_failfast", maxsize=0, distributed=False, auto_recovery=False
         )
         try:
-            ch_ff.put("init", key="k")
-            assert ch_ff.get(key="k") == "init"
-            ray.kill(ch_ff._get_channel_actor(0))
-            time.sleep(0.3)
-            with pytest.raises(Exception):
-                ch_ff.put("should-fail", key="k")
+            warmup_and_kill(ch_ff)
+            with pytest.raises(ray.exceptions.ActorDiedError):
+                wait(ch_ff.put("should-fail", key="k", async_op=True), "fail-fast put")
         finally:
             ch_ff.close()
 
