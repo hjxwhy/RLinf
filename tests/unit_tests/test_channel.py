@@ -1894,6 +1894,22 @@ def test_remove_key_clears_dealt_consumer_queues_too():
     assert not dealt_left
 
 
+@pytest.mark.parametrize("dispatcher", [None, "least_loaded"])
+def test_remove_key_releases_abandoned_get_without_sending(dispatcher):
+    async def run():
+        worker = _stub_worker(dispatcher=dispatcher)
+        dst = WorkerAddress("actor", 0)
+        pending = asyncio.create_task(worker.get(dst, query_id=1, key="old"))
+        await asyncio.sleep(0)
+        assert worker.remove_key("old", cancel_pending_gets=True) == 0
+        with pytest.raises(KeyError, match="old"):
+            await asyncio.wait_for(pending, 1)
+        await worker._enqueue("old", "fresh", 1)
+        assert worker.qsize("old") == 1
+
+    asyncio.run(run())
+
+
 # --- resolution ---------------------------------------------------------------
 
 
@@ -2876,6 +2892,7 @@ def _get_channel(channel_name, recv_factory, actor_handle):
     channel._channel_name = channel_name
     channel._current_worker = SimpleNamespace(
         worker_address=WorkerAddress("Worker", ranks=0),
+        worker_info=SimpleNamespace(auto_recovery=False),
         recv=lambda *args, **kwargs: recv_factory(),
     )
     channel._get_channel_rank_by_key = lambda key: 0

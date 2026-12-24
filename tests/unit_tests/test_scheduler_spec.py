@@ -3797,7 +3797,7 @@ class TestSchedulerRuntimeVerification:
         cw._rank = 0
         cw._generation_fence_lock = threading.Lock()
         cw._min_valid_generation_by_sender = {}
-        cw._inflight_put_recvs = {}
+        cw._inflight_transfers = {}
         cw._comm_lock = _TrackedRLock()
 
         src_addr = WorkerAddress("prod", 0)
@@ -3916,10 +3916,11 @@ class TestSchedulerRuntimeVerification:
                 ]
             )
 
-    def test_channel_worker_fence_fails_stale_inflight_put_recv_without_stealing(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("operation", ["put", "get", "get_batch"])
+    def test_channel_worker_fence_fails_stale_inflight_transfer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
     ):
-        """Fencing gen 1 must fail its in-flight put recv so it cannot steal gen 2's item."""
+        """A replacement's first send or receive must match its own request."""
         from unittest import mock
 
         from rlinf.scheduler.channel import StaleGenerationError
@@ -3943,7 +3944,7 @@ class TestSchedulerRuntimeVerification:
         cw._rank = 0
         cw._generation_fence_lock = threading.Lock()
         cw._min_valid_generation_by_sender = {}
-        cw._inflight_put_recvs = {}
+        cw._inflight_transfers = {}
         cw._comm_lock = _TrackedRLock()
         cw._death_handler_lock = threading.Lock()
         cw._pending_death_peers = {}
@@ -3955,51 +3956,66 @@ class TestSchedulerRuntimeVerification:
         cw._consumer_queues = {}
         cw._logger = logging.getLogger("test_ch_no_steal")
 
-        delivered: list[tuple[int, str]] = []
+        delivered: list[tuple[int, str | list[str]]] = []
         allow_deliver = threading.Event()
         comm_counter = [0]
 
-        def _fake_recv(_grp, _rank, async_op=True):
+        direction = "recv" if operation == "put" else "send"
+
+        def _pending_transfer(*args, async_op, piggyback_payload=None):
             assert async_op is True
             cid = comm_counter[0]
             comm_counter[0] += 1
 
-            def _recv_op():
+            def _transfer():
                 if not allow_deliver.is_set():
                     raise TransportError("peer gen 1 died")
-                delivered.append((cid, "fresh-item"))
+                delivered.append(
+                    (cid, "fresh-item" if direction == "recv" else args[0])
+                )
                 return ("fresh-item", ("k", 0))
 
             w = AsyncFuncWork(
-                _recv_op,
+                _transfer,
                 should_retry=True,
                 retry_exception=TransportError,
                 retry_time=0.005,
             )
-            cg._watch_work(w, "recv", cid, is_async=True)
-            cg._enqueue_async_work("_recv_work_queues", "recv", w, cid, None)
+            cg._watch_work(w, direction, cid, is_async=True)
+            cg._enqueue_async_work(f"_{direction}_work_queues", direction, w, cid, None)
             return w
 
-        cw.recv = _fake_recv
+        cw.recv = cw.send = _pending_transfer
+        peer = WorkerAddress("prod", 0)
+
+        async def _request(generation):
+            if operation == "put":
+                await cw.put(peer, src_generation=generation)
+                return
+            await cw._enqueue("k", "stale-item" if generation == 1 else "fresh-item", 1)
+            if operation == "get":
+                await cw.get(peer, generation, key="k", dst_generation=generation)
+            else:
+                await cw.get_batch(
+                    peer, generation, 1, key="k", dst_generation=generation
+                )
 
         async def _scenario() -> None:
-            src = WorkerAddress("prod", 0)
-            t1 = asyncio.create_task(cw.put(src, nowait=False, src_generation=1))
+            t1 = asyncio.create_task(_request(1))
             await asyncio.sleep(0.03)
-            # Fence gen 1 and reset recv queue; stale gen-1 recv must be failed and NOT requeued.
-            cw._advance_sender_fence(src, 2)
+            cw._advance_sender_fence(peer, 2)
             cg.reset_on_failure(drain_timeout=1.0, peer_dead=True, recreate_queues=True)
 
             with pytest.raises(StaleGenerationError):
-                await t1
+                await asyncio.wait_for(t1, 2)
 
-            # Gen 2 put arrives and receives fresh-item cleanly (comm_id=1, never stolen by comm_id=0).
-            t2 = asyncio.create_task(cw.put(src, nowait=False, src_generation=2))
+            t2 = asyncio.create_task(_request(2))
             await asyncio.sleep(0.02)
             allow_deliver.set()
-            await t2
-            assert delivered == [(1, "fresh-item")]
-            assert cw.qsize("k") == 1
+            await asyncio.wait_for(t2, 2)
+            expected = ["fresh-item"] if operation == "get_batch" else "fresh-item"
+            assert delivered == [(1, expected)]
+            assert cw.qsize("k") == int(operation == "put")
 
         try:
             with mock.patch.object(cw, "maxsize", return_value=0):
@@ -4227,7 +4243,7 @@ class TestSchedulerRuntimeVerification:
         cw._rank = 0
         cw._generation_fence_lock = threading.Lock()
         cw._min_valid_generation_by_sender = {}
-        cw._inflight_put_recvs = {}
+        cw._inflight_transfers = {}
         cw._comm_lock = _TrackedRLock()
         cw._death_handler_lock = threading.Lock()
         cw._pending_death_peers = {}
@@ -4408,7 +4424,7 @@ class TestSchedulerRuntimeVerification:
             cw._rank = 0
             cw._generation_fence_lock = threading.Lock()
             cw._min_valid_generation_by_sender = {src: 1}
-            cw._inflight_put_recvs = {}
+            cw._inflight_transfers = {}
             cw._comm_lock = _TrackedRLock()
             cw._worker_manager = None
             calls: list[str] = []
@@ -4453,7 +4469,7 @@ class TestSchedulerRuntimeVerification:
             )
             cw._min_valid_generation_by_sender = {src: 1}
             stale_recv = AsyncFuncWork(lambda: None)
-            cw._inflight_put_recvs = {src: [(1, stale_recv)]}
+            cw._inflight_transfers = {src: [(1, stale_recv)]}
             cw._rendezvous = mock.Mock(_name_conn_map={"cg-ch-prod": gen2_group})
             cw._rendezvous.snapshot_local_connections.return_value = [
                 ("cg-ch-prod", gen2_group)
@@ -4495,7 +4511,7 @@ class TestSchedulerRuntimeVerification:
                 toctou_calls.append(f"reset(peer_dead={kw.get('peer_dead')})")
             )
             cw._min_valid_generation_by_sender = {src: 1}
-            cw._inflight_put_recvs = {}
+            cw._inflight_transfers = {}
             cw._rendezvous = mock.Mock(_name_conn_map={"cg-ch-toctou": toctou_group})
             cw._rendezvous.snapshot_local_connections.return_value = [
                 ("cg-ch-toctou", toctou_group)
@@ -6113,7 +6129,7 @@ class TestSchedulerRuntimeVerification:
         cw_err._rank = 0
         cw_err._generation_fence_lock = threading.Lock()
         cw_err._min_valid_generation_by_sender = {}
-        cw_err._inflight_put_recvs = {}
+        cw_err._inflight_transfers = {}
         cw_err._comm_lock = _TrackedRLock()
         cw_err._death_handler_lock = threading.Lock()
         cw_err._pending_death_peers = {}
@@ -6796,7 +6812,7 @@ class TestSchedulerRuntimeVerification:
             cw._deals = False
             cw._generation_fence_lock = threading.Lock()
             cw._min_valid_generation_by_sender = {}
-            cw._inflight_put_recvs = {}
+            cw._inflight_transfers = {}
             cw._worker_manager = wm
             cw._rendezvous = None
             return cw
@@ -6937,7 +6953,7 @@ class TestSchedulerRuntimeVerification:
             cw._deals = False
             cw._generation_fence_lock = threading.Lock()
             cw._min_valid_generation_by_sender = {}
-            cw._inflight_put_recvs = {}
+            cw._inflight_transfers = {}
             cw._worker_manager = None
             cw._rendezvous = None
             return cw
@@ -8499,7 +8515,7 @@ class TestSchedulerRuntimeVerification:
         cw_gen1._rank = 0
         cw_gen1._generation_fence_lock = threading.Lock()
         cw_gen1._min_valid_generation_by_sender = {}
-        cw_gen1._inflight_put_recvs = {}
+        cw_gen1._inflight_transfers = {}
         cw_gen1._worker_manager = SimpleNamespace(get_min_valid_generation=lambda _a: 1)
         cw_gen1.fence_sender = mock.Mock()
         cw_gen1._teardown_fenced_sender_groups = mock.Mock()

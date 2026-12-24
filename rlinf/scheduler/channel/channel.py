@@ -969,6 +969,14 @@ class Channel:
             except asyncio.QueueFull:
                 raise asyncio.QueueFull
 
+    def _get_request(self, query_id: int, key: Any) -> dict[str, Any]:
+        """Bind replies to the requesting incarnation when a worker can restart."""
+        worker = self._current_worker
+        request = {"dst_addr": worker.worker_address, "query_id": query_id, "key": key}
+        if worker.worker_info.auto_recovery:
+            request["dst_generation"] = worker.generation
+        return request
+
     def get(self, key: Any = DEFAULT_KEY, async_op: bool = False) -> AsyncWork | Any:
         """Get an item from the channel queue.
 
@@ -999,11 +1007,7 @@ class Channel:
                     )
                 raise prior_exc
             query_id = uuid.uuid4().int
-            get_kwargs = {
-                "dst_addr": self._current_worker.worker_address,
-                "query_id": query_id,
-                "key": key,
-            }
+            get_kwargs = self._get_request(query_id, key)
             request_work = AsyncChannelWork(
                 channel_name=self._channel_name,
                 channel_key=key,
@@ -1043,7 +1047,11 @@ class Channel:
                 return async_channel_work.wait()
 
     def remove_key(
-        self, key: Any = DEFAULT_KEY, async_op: bool = False
+        self,
+        key: Any = DEFAULT_KEY,
+        async_op: bool = False,
+        *,
+        cancel_pending_gets: bool = False,
     ) -> AsyncWork | int:
         """Drop every queued item for ``key`` and delete the key's queues.
 
@@ -1055,6 +1063,8 @@ class Channel:
         Args:
             key (Any): The key whose items and queues are dropped.
             async_op (bool): Whether to perform the removal asynchronously.
+            cancel_pending_gets (bool): Release blocked gets locally if every
+                reader of this key has disconnected.
 
         Returns:
             AsyncWork | int: The removal work when ``async_op`` is True,
@@ -1074,6 +1084,7 @@ class Channel:
             method="remove_key",
             channel_actor_getter=self._channel_actor_getter(target_rank),
             key=key,
+            cancel_pending_gets=cancel_pending_gets,
         )
         if async_op:
             return async_channel_work
@@ -1105,12 +1116,8 @@ class Channel:
             if prior_exc is not None:
                 raise prior_exc
             query_id = uuid.uuid4().int
-            get_kwargs = {
-                "dst_addr": self._current_worker.worker_address,
-                "query_id": query_id,
-                "key": key,
-                "nowait": True,
-            }
+            get_kwargs = self._get_request(query_id, key)
+            get_kwargs["nowait"] = True
             request_work = AsyncChannelWork(
                 channel_name=self._channel_name,
                 channel_key=key,
@@ -1179,12 +1186,8 @@ class Channel:
                     )
                 raise prior_exc
             query_id = uuid.uuid4().int
-            get_kwargs = {
-                "dst_addr": self._current_worker.worker_address,
-                "query_id": query_id,
-                "target_weight": target_weight,
-                "key": key,
-            }
+            get_kwargs = self._get_request(query_id, key)
+            get_kwargs["target_weight"] = target_weight
             request_work = AsyncChannelWork(
                 channel_name=self._channel_name,
                 channel_key=key,
