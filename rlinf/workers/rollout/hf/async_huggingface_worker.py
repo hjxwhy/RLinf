@@ -18,17 +18,26 @@ from typing import Optional
 from omegaconf.omegaconf import DictConfig
 from ray.exceptions import RayActorError
 
-from rlinf.data.schema.elastic_rollout import RequestShard, RolloutReady, RolloutResult
+from rlinf.data.schema.elastic_rollout import (
+    PatchReady,
+    RequestShard,
+    RolloutJoining,
+    RolloutReady,
+    RolloutResult,
+    SyncWeights,
+)
 from rlinf.data.schema.embodied_types import EndOfStream, EnvProducer, PolicyInput
+from rlinf.hybrid_engines.weight_syncer import PatchWeightSyncer
 from rlinf.scheduler import Channel, ComponentPlacement, Worker
 from rlinf.scheduler.worker.routing import CommMapper
+from rlinf.scheduler.worker.worker_group import WorkerSetupError
 from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 
 
 class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker):
     @staticmethod
     def recovery_options(cfg: DictConfig) -> dict:
-        """Restart fixed-weight replicas independently on actor or node loss."""
+        """Restart inference replicas independently on actor or node loss."""
         if not cfg.runner.get("enable_elastic_rollout", False):
             return {}
         return {
@@ -73,6 +82,42 @@ class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker):
         except asyncio.CancelledError:
             pass
 
+    async def _init_replica(self, actor_channel: Channel) -> None:
+        self._base_fingerprint = self.init_worker()
+        self._publication = -1
+        await actor_channel.put(
+            RolloutJoining(self._replica), async_op=True
+        ).async_wait()
+
+    def _rollout_state_dict(self):
+        return self.hf_model.state_dict()
+
+    async def _receive_publication(
+        self, update: SyncWeights, requests: Channel, actor: Channel
+    ) -> None:
+        if (
+            update.base_fingerprint is not None
+            and update.base_fingerprint != self._base_fingerprint
+        ):
+            raise WorkerSetupError(
+                "Actor and rollout have different base weights or normalization."
+            )
+        # Publication numbers order commands. Algorithms may legitimately
+        # publish several times with the same internal model version.
+        if update.version <= self._publication:
+            return
+        receipt = update
+        if (
+            isinstance(self.weight_syncer, PatchWeightSyncer)
+            and not self.weight_syncer.receiver_initialized()
+        ):
+            metadata = self.weight_syncer.prepare_replica(self._rollout_state_dict())
+            receipt = PatchReady(update, metadata)
+        await requests.put(receipt, key=SyncWeights, async_op=True).async_wait()
+        await self.sync_model_from_actor()
+        self._publication = update.version
+        await actor.put(self._replica, async_op=True).async_wait()
+
     async def _generate(
         self,
         input_channel: Channel,
@@ -84,17 +129,15 @@ class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker):
         if elastic:
             self._elastic_writes = []
             if self.cfg.runner.get("enable_elastic_rollout", False):
-                # Only generate is replayed. Load the same fixed checkpoint on
-                # every incarnation before advertising this inbox.
-                fingerprint = self.init_worker()
+                # Only generate is replayed. Load the policy before advertising this inbox.
+                self._replica = RolloutReady(self._rank, self.generation)
                 self._shard_results = {}
-                self._replica = RolloutReady(self._rank, self.generation, fingerprint)
                 # A blocked get from the previous incarnation must not steal
                 # the replacement's first request. No new work targets us yet.
                 await input_channel.remove_key(
                     self._rank, async_op=True, cancel_pending_gets=True
                 ).async_wait()
-                await actor_channel.put(self._replica, async_op=True).async_wait()
+                await self._init_replica(actor_channel)
             self._producers: dict[int, EnvProducer] = {}
             self._next_step: dict[int, int] = {}
             # _fill_batch counts requests. One vectorized source can supply many rows.
@@ -173,6 +216,13 @@ class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker):
             if isinstance(item, EndOfStream):
                 await flush()
                 return None
+            if isinstance(item, SyncWeights):
+                # A coalesced batch can straddle the update marker. Finish all
+                # earlier forwards before allowing the receiver to mutate weights.
+                if item.target == self._replica:
+                    await flush()
+                    await self._receive_publication(item, requests, actor)
+                continue
             if isinstance(item, EnvProducer):
                 await flush()
                 previous = self._producers.get(item.rank)

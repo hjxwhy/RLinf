@@ -2290,7 +2290,7 @@ def _episode_data():
     }
 
 
-def _make(cfg=None, *, env_world_size=1, actor_world_size=1):
+def _make(cfg=None, *, env_world_size=1, actor_world_size=1, **options):
     """Build the public collector with a deterministic cluster geometry."""
     cfg = cfg if cfg is not None else _config()
     geometry = RolloutGeometry(
@@ -2301,7 +2301,7 @@ def _make(cfg=None, *, env_world_size=1, actor_world_size=1):
     )
     collector = select_trajectory_collector(cfg)()
     with patch.object(RolloutGeometry, "from_cfg", return_value=geometry):
-        collector.setup(ChannelContext(name="Actor", cfg=cfg))
+        collector.setup(ChannelContext(name="Actor", cfg=cfg, options=options))
     return collector
 
 
@@ -2970,11 +2970,9 @@ def test_rollout_commit_retries_only_missing_slots_and_fences_late_results():
     key = TrajectoryKey(0, 0, 0, 0, 0, 1)
     control = ReplyQueue(key.producer, "Env:0")
     a, b, replacement = (
-        RolloutReady(rank, gen, "fixed") for rank, gen in [(0, 1), (1, 1), (1, 2)]
+        RolloutReady(rank, gen) for rank, gen in [(0, 1), (1, 1), (1, 2)]
     )
     _collect(collector, a, b, Register(control, {0: 1, 1: 1}))
-    with pytest.raises(ValueError, match="different fixed policy"):
-        _collect(collector, RolloutReady(1, 2, "different"))
 
     def part(worker, slot, value):
         return RolloutResult(
@@ -2989,6 +2987,10 @@ def test_rollout_commit_retries_only_missing_slots_and_fences_late_results():
             policy=_policy(key, value, offset=slot),
         )
 
+    wrong_version = part(a, 0, 1.0)
+    wrong_version.version = 1
+    with pytest.raises(ValueError, match="fixed policy version"):
+        _collect(collector, wrong_version)
     # The first reply wins even if another attempt sampled a different action.
     assert not _collect(
         collector, part(a, 0, 1.0), part(b, 0, 9.0), replacement, part(b, 1, 8.0)
@@ -3035,7 +3037,57 @@ def test_rollout_commit_retries_only_missing_slots_and_fences_late_results():
     ] * 2
 
 
-def test_rollout_commit_external_actions_and_final_before_earlier_request():
+def test_rollout_commit_replacements_wait_for_sync_before_serving():
+    from rlinf.data.schema.elastic_rollout import (
+        PolicyVersion,
+        Probe,
+        Register,
+        ReplyQueue,
+        RolloutJoining,
+        RolloutReady,
+        SyncRequired,
+    )
+
+    cfg = _config(runner={"enable_elastic_env": True, "enable_elastic_rollout": True})
+    collector = _make(cfg, initial_version=7)
+    control = ReplyQueue(TrajectoryKey(0, 0, 0, 0, 0, 1).producer, "Env:0")
+    a, b = RolloutReady(0, 1), RolloutReady(1, 1)
+    assert _collect(collector, RolloutJoining(a), RolloutJoining(b)) == [
+        (DEFAULT_KEY, SyncRequired())
+    ]
+    assert _collect(collector, PolicyVersion(7)) == [(PolicyVersion, (a, b))]
+    _collect(collector, a, b, Register(control, {0: 1}))
+
+    def available():
+        [(_, status)] = _collect(collector, Probe(control, 0))
+        return status.ready
+
+    # Only the newest incarnation can acknowledge a publication.
+    b2, b3, b4, b5 = (RolloutReady(1, gen) for gen in range(2, 6))
+    assert not _collect(collector, RolloutJoining(b2), RolloutJoining(b3))
+    assert available() == (a,)
+    assert _collect(collector, PolicyVersion(8)) == [(PolicyVersion, (b3, a))]
+    assert available() == (a,)
+    assert not _collect(collector, RolloutJoining(b4), b3, b4)
+    assert available() == (a,)
+    assert _collect(collector, PolicyVersion(9, final=True)) == [
+        (PolicyVersion, (b4, a))
+    ]
+    _collect(collector, b4)
+    assert available() == (a, b4)
+    # No further training will wake the actor. Only the replacement needs v9.
+    assert _collect(collector, RolloutJoining(b5)) == [(DEFAULT_KEY, SyncRequired())]
+    assert _collect(collector, PolicyVersion(9, final=True)) == [(PolicyVersion, (b5,))]
+    _collect(collector, b5)
+    assert available() == (a, b5)
+    assert _collect(collector, PolicyVersion(9, final=True)) == [(PolicyVersion, ())]
+    assert _collect(collector, SyncRequired(), SyncRequired()) == [
+        (DEFAULT_KEY, SyncRequired())
+    ]
+
+
+@pytest.mark.parametrize("driver_sync", [False, True])
+def test_rollout_commit_external_actions_and_final_before_earlier_request(driver_sync):
     from rlinf.data.schema.elastic_rollout import (
         Register,
         ReplyQueue,
@@ -3047,7 +3099,9 @@ def test_rollout_commit_external_actions_and_final_before_earlier_request():
         algorithm={"dagger": {"online_lerobot": {"enabled": True}}},
         env={"train": {"max_steps_per_rollout_epoch": 2}},
     )
-    collector = _make(cfg)
+    collector = _make(
+        cfg, driver_sync=driver_sync, initial_version=0 if driver_sync else None
+    )
     for gen in (1, 2):
         key = TrajectoryKey(0, 0, 0, 0, 0, gen)
         source = _source(key)
@@ -3079,14 +3133,18 @@ def test_rollout_commit_external_actions_and_final_before_earlier_request():
             stale = action
     assert not _collect(collector, stale)
     results = _collect(collector, action, action, final)
-    assert len(results) == 4
-    assert [results[i][1][0] for i in (1, 3)] == [0, 1]
-    actor = TrajectoryCollector()
-    with patch.object(
-        RolloutGeometry, "from_cfg", return_value=collector.plan.geometry
-    ):
-        actor.setup(ChannelContext(name="Actor", cfg=cfg))
-    [(_, episodes)] = _collect(actor, *results[0][1], *results[2][1])
+    assert [item[0] for key, item in results if isinstance(key, ReplyQueue)] == [0, 1]
+    if driver_sync:
+        # Native DAgger receives complete episodes on the actor queue.
+        [episodes] = [item for key, item in results if key == DEFAULT_KEY]
+    else:
+        assert len(results) == 4
+        actor = TrajectoryCollector()
+        with patch.object(
+            RolloutGeometry, "from_cfg", return_value=collector.plan.geometry
+        ):
+            actor.setup(ChannelContext(name="Actor", cfg=cfg))
+        [(_, episodes)] = _collect(actor, *results[0][1], *results[2][1])
     assert episodes[0][0]["actions"].item() == 2.0
 
 

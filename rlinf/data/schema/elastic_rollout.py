@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Commit fixed-policy inference results on the stable trajectory channel."""
+"""Route inference requests and commit results on the stable trajectory channel."""
 
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterator
@@ -28,8 +28,10 @@ from rlinf.data.schema.embodied_types import (
     TrajectorySource,
 )
 from rlinf.scheduler.channel.channel import DEFAULT_KEY
-from rlinf.scheduler.channel.hooks import ChannelContext, LeastLoadedDispatcher
-from rlinf.scheduler.worker.worker_group import WorkerSetupError
+from rlinf.scheduler.channel.hooks import (
+    ChannelContext,
+    LeastLoadedDispatcher,
+)
 
 
 @dataclass(frozen=True)
@@ -38,7 +40,6 @@ class RolloutReady:
 
     rank: int
     generation: int
-    fingerprint: str
 
 
 @dataclass(frozen=True)
@@ -85,6 +86,43 @@ class RequestShard:
     slot: int
     target: RolloutReady
     request: PolicyInput
+
+
+@dataclass(frozen=True)
+class RolloutJoining:
+    """A fresh replica with an empty inbox, not yet serving actions."""
+
+    replica: RolloutReady
+
+
+@dataclass(frozen=True)
+class SyncWeights:
+    """Stop at a batch boundary and receive the next actor publication."""
+
+    target: RolloutReady
+    base_fingerprint: str | None
+    version: int
+
+
+@dataclass(frozen=True)
+class PatchReady:
+    """A new replica acknowledges its first marker with its tensor layout."""
+
+    marker: SyncWeights
+    metadata: dict
+
+
+@dataclass(frozen=True)
+class SyncRequired:
+    """Wake the learner even when no further episode can trigger an update."""
+
+
+@dataclass(frozen=True)
+class PolicyVersion:
+    """Ask the trajectory channel for this publication's participants."""
+
+    step: int
+    final: bool = False
 
 
 @dataclass
@@ -146,10 +184,6 @@ class RolloutResult:
         self, expected: TrajectorySource, previous: TrajectoryKey | None
     ) -> None:
         """Verify both sides of the chunk boundary before the collector sees either."""
-        if self.version != 0:
-            raise ValueError(
-                f"Fixed rollout expected checkpoint version 0, got {self.version}"
-            )
         if self.source != expected:
             raise ValueError(f"Expected {expected}, got {self.source}")
         if (self.action is not None) != (not self.final and not self.external):
@@ -174,6 +208,7 @@ class _Stream:
     registration: Register
     next_step: int
     sequence: int = 0
+    versions: dict[int, int] = field(default_factory=dict)
     previous: TrajectoryKey | None = None
     pending: dict[int, dict[int, RolloutResult]] = field(default_factory=dict)
     stalled: dict[int, RolloutReady] = field(default_factory=dict)
@@ -188,6 +223,8 @@ class RolloutDispatcher(LeastLoadedDispatcher):
 
     def route(self, item: Any, key: Any) -> str | None:
         """Send receipts directly to their env, and balance trajectories normally."""
+        if key is PolicyVersion:
+            return None
         if isinstance(key, ReplyQueue):
             return key.consumer
         return super().route(item, key)
@@ -201,7 +238,12 @@ class RolloutCollector(TrajectoryCollector):
     def setup(self, ctx: ChannelContext) -> None:
         """Initialize the replica directory and independent stream cursors."""
         super().setup(ctx)
-        self._fingerprint: str | None = None
+        self._initial_version = ctx.options.get("initial_version")
+        self._driver_sync = ctx.options.get("driver_sync", False)
+        self._finished = False
+        self._joining: dict[int, RolloutReady] = {}
+        self._wake_pending = False
+        self._offered: dict[int, int] = {}
         self._ready: dict[int, RolloutReady] = {}
         self._requests: dict[int, _Stream] = {}
 
@@ -212,24 +254,56 @@ class RolloutCollector(TrajectoryCollector):
             if stream.stalled.get(rank) != replica
         )
 
+    def _wake_actor(self) -> Iterator[tuple[str, SyncRequired]]:
+        # Step-driven learners poll at training boundaries, including warmup.
+        # Only the blocking episode consumer needs an explicit wakeup.
+        if not self._driver_sync and not self._wake_pending:
+            self._wake_pending = True
+            yield DEFAULT_KEY, SyncRequired()
+
     def collect(self, item: Any, key: Any) -> Iterator[tuple[Any, Any]]:
         """Accept a control message or a complete per-shard result."""
         if isinstance(item, EndOfStream):
             yield from super().collect(item, key)
             return
-        if isinstance(item, RolloutReady):
-            previous = self._ready.get(item.rank)
-            if previous and item.generation <= previous.generation:
-                return
-            if not item.fingerprint or self._fingerprint not in (
-                None,
-                item.fingerprint,
-            ):
-                raise WorkerSetupError(
-                    f"Rollout {item.rank} loaded a different fixed policy"
-                )
-            self._fingerprint = item.fingerprint
-            self._ready[item.rank] = item
+        if isinstance(item, SyncRequired):
+            # A receiver reached the batch boundary after the runner stopped
+            # waiting. The current actor step can be sent even after training.
+            yield from self._wake_actor()
+            return
+        if isinstance(item, PolicyVersion):
+            self._finished |= item.final
+            self._wake_pending = False
+            # Re-sending the current step admits waiters without interrupting
+            # healthy replicas that have already installed it.
+            targets = []
+            for replica in (*self._joining.values(), *self._ready.values()):
+                if self._offered.get(replica.rank, -1) < item.step:
+                    targets.append(replica)
+                    self._offered[replica.rank] = item.step
+            yield PolicyVersion, tuple(targets)
+            return
+        if isinstance(item, (RolloutJoining, RolloutReady)):
+            joining = isinstance(item, RolloutJoining)
+            replica = item.replica if joining else item
+            rank = replica.rank
+            current = self._joining.get(rank) or self._ready.get(rank)
+            if joining and self._initial_version is not None:
+                if current and replica.generation <= current.generation:
+                    return
+                self._ready.pop(rank, None)
+                self._offered.pop(rank, None)
+                self._joining[rank] = replica
+                if current is None or self._finished or not self._ready:
+                    yield from self._wake_actor()
+            else:
+                if self._initial_version is not None:
+                    if self._joining.get(rank) != replica or rank not in self._offered:
+                        return
+                    del self._joining[rank]
+                elif current and replica.generation <= current.generation:
+                    return
+                self._ready[rank] = replica
             for stream in self._requests.values():
                 stream.routes_changed = True
             return
@@ -248,7 +322,10 @@ class RolloutCollector(TrajectoryCollector):
             if current and producer.generation < current.generation:
                 return
             if current != producer:
-                stream = _Stream(item, stream.next_step if stream else 0)
+                stream = _Stream(
+                    item,
+                    stream.next_step if stream else 0,
+                )
                 self._requests[producer.rank] = stream
                 self._streams.pop(producer.rank, None)
             yield (
@@ -276,7 +353,11 @@ class RolloutCollector(TrajectoryCollector):
                     if self._ready.get(replica.rank) == replica:
                         stream.stalled[replica.rank] = replica
                         stream.routes_changed = True
-            yield item.reply, Status(self._available(stream), stream.next_step, missing)
+            available = self._available(stream)
+            if missing and not available and self._joining:
+                # No inference means no new episodes to drive another update.
+                yield from self._wake_actor()
+            yield item.reply, Status(available, stream.next_step, missing)
             return
         if item.worker is None:
             if self.plan.mode is not TrajectoryMode.LEROBOT or not (
@@ -291,6 +372,8 @@ class RolloutCollector(TrajectoryCollector):
                 stream.routes_changed = True
         if item.sequence < stream.sequence:
             return
+        if self._initial_version is None and item.version != 0:
+            raise ValueError(f"Expected fixed policy version 0, got {item.version}")
         parts = stream.pending.setdefault(item.sequence, {})
         if item.slot not in sizes or item.slot in parts:
             return
@@ -314,6 +397,15 @@ class RolloutCollector(TrajectoryCollector):
             offset = 0
             for slot, size in sizes.items():
                 part = parts[slot]
+                # A vectorized source can span replicas at different update
+                # boundaries. Preserve the version order of each logical range.
+                if part.worker is not None and self._initial_version is not None:
+                    previous = stream.versions.get(slot, self._initial_version)
+                    if part.version < previous:
+                        raise ValueError(
+                            f"Policy version regressed from {previous} to {part.version}"
+                        )
+                    stream.versions[slot] = part.version
                 part.validate(
                     TrajectorySource(source_key, size, offset), stream.previous
                 )
@@ -326,7 +418,7 @@ class RolloutCollector(TrajectoryCollector):
                 for fragment in (parts[slot].policy, parts[slot].env)
                 if fragment is not None
             ]
-            if self.plan.mode is TrajectoryMode.LEROBOT:
+            if self.plan.mode is TrajectoryMode.LEROBOT and not self._driver_sync:
                 # The single recording actor owns image decoding and episode assembly.
                 yield DEFAULT_KEY, fragments
             else:

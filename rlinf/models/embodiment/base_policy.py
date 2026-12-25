@@ -67,20 +67,6 @@ class BasePolicy(ABC):
         configured env and pass ``env_name`` automatically.
     """
 
-    def inference_fingerprint(self) -> str:
-        """Identify the loaded inference tensors when a fixed policy joins a run."""
-        import hashlib
-
-        import torch
-
-        digest = hashlib.sha256()
-        for name, tensor in sorted(self.state_dict().items()):
-            digest.update(f"{name}{tuple(tensor.shape)}{tensor.dtype}".encode())
-            digest.update(
-                tensor.detach().reshape(-1).cpu().contiguous().view(torch.uint8).numpy()
-            )
-        return digest.hexdigest()
-
     def forward(self, forward_type=ForwardType.DEFAULT, **kwargs):
         if forward_type == ForwardType.DEFAULT:
             return self.default_forward(**kwargs)

@@ -66,6 +66,8 @@ from rlinf.scheduler import (
     Worker,
     split_channel_message,
 )
+from rlinf.scheduler.connection.async_work import PeerCommunicationError
+from rlinf.scheduler.transport.errors import TransportError
 from rlinf.utils.obs_compression import decompress_obs, infer_obs_batch_size
 from rlinf.utils.pinned_offload import pinned_offload_context
 from rlinf.utils.placement import HybridComponentPlacement
@@ -320,8 +322,6 @@ class MultiStepRolloutWorker(Worker):
         self.setup_sample_params()
         if self.enable_offload:
             self.offload_model()
-        if self.cfg.runner.get("enable_elastic_rollout", False):
-            return self.hf_model.inference_fingerprint()
 
     def setup_sample_params(self):
         # sampling parameters for rollout
@@ -825,11 +825,30 @@ class MultiStepRolloutWorker(Worker):
             else None,
         )
 
+    async def _recv_weight_bucket(self) -> Any:
+        """Discard this replica if a bucket is missing or its connection broke."""
+        try:
+            work = self.recv(
+                self.actor_group_name,
+                self.actor_weight_src_rank,
+                async_op=True,
+                options=self._sync_weight_comm_options,
+            )
+            if not self.cfg.runner.get("enable_elastic_rollout", False):
+                return await work.async_wait()
+            return await asyncio.wait_for(work.async_wait(), 30)
+        except (TransportError, PeerCommunicationError) as exc:
+            if not self.cfg.runner.get("enable_elastic_rollout", False):
+                raise
+            raise ConnectionError("Interrupted actor weight transfer") from exc
+
     @Worker.timer("sync_model_from_actor")
     async def sync_model_from_actor(self):
         """Sync model parameters from the actor worker."""
 
         async def recv_func() -> Any:
+            if self.cfg.runner.get("enable_elastic_rollout", False):
+                return await self._recv_weight_bucket()
             return await self.broadcast(
                 None,
                 groups=[

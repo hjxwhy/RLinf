@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import threading
 from collections.abc import Iterator
@@ -115,23 +114,6 @@ class QwenMMDiTPolicy(torch.nn.Module, BasePolicy):
         self.action_scale = np.asarray(norm["action"]["scale"], dtype=np.float32)
         self.image_size = tuple(cfg.image_size)
         self.action_mask = wbc.build_unitree_fullbody_action_mask()
-
-    def inference_fingerprint(self) -> str:
-        """Include the external vLLM backbone and the active WBC normalization."""
-        digest = hashlib.sha256(super().inference_fingerprint().encode())
-        if self.model._uses_vllm:
-            # The backbone lives outside this process and reads the same checkpoint.
-            with Path(self.model.model_path).open("rb") as stream:
-                while block := stream.read(8 << 20):
-                    digest.update(block)
-        for value in (
-            self.state_offset,
-            self.state_scale,
-            self.action_offset,
-            self.action_scale,
-        ):
-            digest.update(value.tobytes())
-        return digest.hexdigest()
 
     def default_forward(self, **kwargs: Any) -> None:
         """EXPO²-FT trains the flow head directly from replay."""
