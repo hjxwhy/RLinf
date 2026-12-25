@@ -23,6 +23,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from rlinf.data.datasets.dagger import RollingLeRobotDataset
 from rlinf.data.datasets.dagger.lerobot_io import LeRobotEpisode
+from rlinf.data.schema.elastic_rollout import PolicyVersion, SyncRequired
 from rlinf.data.schema.embodied_trajectory import TrajectoryCollector
 from rlinf.data.storage.lerobot import next_lerobot_shard_id
 from rlinf.scheduler import Channel, Worker
@@ -158,34 +159,37 @@ class DataCollectorActorWorker(OnlineLeRobotMixin, Worker):
         super().__init__()
         self.cfg = cfg
         self._init_archive()
+        self._collector: TrajectoryCollector | None = None
 
-    def init_worker(self) -> tuple[str, int] | None:
+    def init_worker(self) -> tuple[str, PolicyVersion] | None:
         """Reserve fresh shard IDs without loading historical episodes."""
         self._build_lerobot_dataset()
+        # A policy update can interrupt reception mid-episode on another robot.
+        if self.cfg.runner.get("enable_elastic_rollout", False):
+            self._collector = TrajectoryCollector()
+            self._collector.setup(ChannelContext(name="Actor", cfg=self.cfg))
         root = Path(self._online_lerobot_cfg().data_path) / f"rank_{self._rank}"
         self._next_lerobot_archive_id = next_lerobot_shard_id(root)
         self.log_info(f"Saving DAgger episodes in {root}")
         return None
 
-    def _on_episode(self, episode: LeRobotEpisode) -> int | None:
+    def _on_episode(self, episode: LeRobotEpisode) -> PolicyVersion | None:
         self.log_info(f"Collected {len(episode.table)} frames in {episode.path}")
         return None
 
-    async def recv_rollout_trajectories(self, input_channel: Channel) -> int | None:
+    async def recv_rollout_trajectories(
+        self, input_channel: Channel
+    ) -> PolicyVersion | SyncRequired | None:
         """Receive completed episodes until the producer drains or weights change."""
-        collector = None
-        if self.cfg.runner.get("enable_elastic_rollout", False):
-            collector = TrajectoryCollector()
-            collector.setup(ChannelContext(name="Actor", cfg=self.cfg))
         while True:
             episodes = await input_channel.get(async_op=True).async_wait()
-            if episodes is None:
-                return None
-            if collector is not None:
+            if episodes is None or isinstance(episodes, SyncRequired):
+                return episodes
+            if self._collector is not None:
                 episodes = [
                     frames
                     for part in episodes
-                    for _, shard in collector.collect(part, DEFAULT_KEY)
+                    for _, shard in self._collector.collect(part, DEFAULT_KEY)
                     for frames in shard
                 ]
             version = None

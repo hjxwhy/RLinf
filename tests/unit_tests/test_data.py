@@ -10054,19 +10054,53 @@ def test_dynamic_rollout_result_multimodal_merge_split_and_batch(monkeypatch):
 
 
 @pytest.mark.placement
-@pytest.mark.parametrize("recover_rollout", [False, True])
-def test_dagger_collection_actor_flushes_on_stream_end(tmp_path, recover_rollout):
-    """A reconnect drops unfinished frames and the final label survives shutdown."""
+@pytest.mark.parametrize(
+    ("recover_rollout", "online"),
+    [(False, False), (True, False), (False, True), (True, True)],
+)
+def test_dagger_collection_actor_flushes_on_stream_end(
+    tmp_path, recover_rollout, online
+):
+    """A reconnect drops unfinished frames, but updating another robot keeps them."""
     pytest.importorskip("lerobot")
     from rlinf.data.datasets.dagger.lerobot_io import LeRobotEpisode
     from rlinf.data.schema.elastic_rollout import RequestShard
     from rlinf.envs import EnvClient
     from rlinf.envs.env import VectorEnv
+    from rlinf.hybrid_engines.weight_syncer import WeightSyncer
     from rlinf.runners.collection_runner import CollectionRunner
     from rlinf.scheduler import Cluster
     from rlinf.scheduler.hardware.accelerators.accelerator import AcceleratorUtil
     from rlinf.utils.placement import EmbodiedComponentPlacement
     from rlinf.workers.actor.collector_actor_worker import DataCollectorActorWorker
+    from rlinf.workers.actor.expo2_actor_worker import Expo2ActorWorker
+    from rlinf.workers.rollout.hf.expo2_rollout_worker import Expo2RolloutWorker
+
+    pending = tmp_path / "robot-1-pending"
+    updated = tmp_path / "robot-0-updated"
+
+    def weights():
+        modules = torch.nn.ModuleDict({"improvement": torch.nn.Linear(1, 1)})
+        modules["improvement"].base_fingerprint = "test-base"
+        return modules
+
+    class OnlineActor(Expo2ActorWorker):
+        def init_worker(self):
+            DataCollectorActorWorker.init_worker(self)
+            self.weight_syncer = WeightSyncer.create(self.cfg.weight_syncer)
+            modules = weights()
+            self.trainer = SimpleNamespace(
+                close=lambda: None,
+                learner=SimpleNamespace(
+                    weights=modules, improvement=modules["improvement"], step=0
+                ),
+            )
+            return "test-base", self._publication(0)
+
+        def _on_episode(self, episode):
+            self.trainer.learner.step += 1
+            updated.touch()
+            return self._publication(self.trainer.learner.step)
 
     class Device(VectorEnv):
         num_envs = 1
@@ -10081,6 +10115,14 @@ def test_dagger_collection_actor_flushes_on_stream_end(tmp_path, recover_rollout
 
         def wait_for_operator(self):
             self.probe()
+            if online and self.tick == 1:
+                # Keep robot 1's first frame open across robot 0's publication.
+                if self.rank == 1:
+                    pending.touch()
+                    if not updated.exists():
+                        return None
+                elif not pending.exists():
+                    return None
             return "control" if self.tick else "policy"
 
         def get_hold_actions(self, fallback=None):
@@ -10098,7 +10140,7 @@ def test_dagger_collection_actor_flushes_on_stream_end(tmp_path, recover_rollout
             }, {}
 
         def step(self, actions):
-            if self.rank == 1 and self.generation == 1 and self.tick:
+            if not online and self.rank == 1 and self.generation == 1 and self.tick:
                 raise ConnectionError("Disconnect before the operator label")
             self.tick += 1
             obs, _ = self.reset()
@@ -10145,7 +10187,7 @@ def test_dagger_collection_actor_flushes_on_stream_end(tmp_path, recover_rollout
             root.connect()
             return [root.slot(0)]
 
-    class Rollout(AsyncMultiStepRolloutWorker):
+    class Rollout(Expo2RolloutWorker if online else AsyncMultiStepRolloutWorker):
         def __init__(self, cfg):
             with patch.object(
                 AcceleratorUtil, "get_torch_platform", return_value=torch.cpu
@@ -10154,7 +10196,10 @@ def test_dagger_collection_actor_flushes_on_stream_end(tmp_path, recover_rollout
 
         def init_worker(self):
             self.setup_sample_params()
-            return "fixed" if recover_rollout else None
+            if online:
+                self.weights = weights()
+                self.hf_model = SimpleNamespace(model=SimpleNamespace(expo2_ft=None))
+                return "test-base"
 
         async def _take_decoupled_shard(self, channel, key, timeout):
             item = await super()._take_decoupled_shard(channel, key, timeout)
@@ -10163,6 +10208,8 @@ def test_dagger_collection_actor_flushes_on_stream_end(tmp_path, recover_rollout
             return item
 
         def _predict_rollout_actions(self, policy_input, **kwargs):
+            if online:
+                assert self.version == 0 and self.hf_model.model.expo2_ft is None
             actions = policy_input.obs["states"].unsqueeze(1)
             return actions, {"forward_inputs": {"action": actions.flatten(1)}}
 
@@ -10186,7 +10233,11 @@ def test_dagger_collection_actor_flushes_on_stream_end(tmp_path, recover_rollout
             },
             "obs_compression": {"enable": True, "codec": "zstd_delta", "level": 1},
         },
-        actor={"model": {"model_type": "mlp", "action_dim": 2}},
+        actor={
+            "group_name": "DaggerCollect",
+            "model": {"model_type": "mlp", "action_dim": 2},
+        },
+        ft={"runner": {"max_steps": 2}},
         rollout={
             "group_name": "RolloutGroup",
             "collect_prev_infos": False,
@@ -10204,13 +10255,19 @@ def test_dagger_collection_actor_flushes_on_stream_end(tmp_path, recover_rollout
         },
         weight_syncer={
             "type": "bucket",
-            "bucket": {"bucket_size": 1024, "load_instant": False},
+            "bucket": {
+                "bucket_size": 1024,
+                "bucket_device": "cpu",
+                "bucket_dtype": None,
+                "load_instant": False,
+            },
         },
     )
     (tmp_path / "rank_0/id_2.partial").mkdir(parents=True)
     cluster = Cluster(num_nodes=1)
     placement = EmbodiedComponentPlacement(cfg, cluster)
-    actor = DataCollectorActorWorker.create_group(cfg).launch(
+    actor_cls = OnlineActor if online else DataCollectorActorWorker
+    actor = actor_cls.create_group(cfg).launch(
         cluster,
         name="DaggerCollect",
         placement_strategy=placement.get_strategy("actor"),
@@ -10239,6 +10296,6 @@ def test_dagger_collection_actor_flushes_on_stream_end(tmp_path, recover_rollout
         assert frame["task"] == f"task-{rank}"
         assert frame["is_success"].item() == bool(rank)
         assert frame["actions"][0] == rank
-        assert frame["actions"][1] > rank
+        assert frame["actions"][1] > (0 if online else rank)
         np.testing.assert_array_equal(frame["intervention_mask"], [False, True])
     assert {ep.frame(0)["env_rank"].item() for ep in episodes} == {0, 1}

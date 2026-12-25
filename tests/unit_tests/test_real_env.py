@@ -9204,8 +9204,16 @@ def test_g1_two_machine_launchers(tmp_path, monkeypatch):
             launch("gpu.sh", "--online-expo2-ft", *invalid)
     recover = "+runner.enable_elastic_rollout=true"
     validate_online(evaluation("--collect", "--robots", "2", "--", recover))
-    with pytest.raises(ValueError, match="fixed weights"):
-        validate_online(evaluation(*online_args, recover))
+    validate_online(evaluation(*online_args, recover))
+    patch_args = (
+        "weight_syncer.type=patch",
+        "+weight_syncer.patch.snapshot_device=cpu",
+    )
+    validate_online(evaluation(*online_args, recover, *patch_args))
+    with pytest.raises(ValueError, match="weight_syncer.patch"):
+        validate_online(evaluation(*online_args, recover, patch_args[0]))
+    with pytest.raises(ValueError, match="staged bucket"):
+        validate_online(evaluation(*online_args, *patch_args))
     with pytest.raises(ValueError, match="fixed weights"):
         validate_online(
             evaluation("--collect", "--follow-expo2-ft", str(checkpoint), "--", recover)

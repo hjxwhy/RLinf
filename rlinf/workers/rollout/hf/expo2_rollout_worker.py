@@ -39,16 +39,20 @@ class Expo2RolloutWorker(AsyncMultiStepRolloutWorker):
         self.weights.to(device).eval()
         return self.weights["improvement"].base_fingerprint
 
-    async def sync_model_from_actor(self) -> int:
-        """Stage all buckets before the synchronous inference loop sees a new version."""
+    def _rollout_state_dict(self):
+        return self.weights.state_dict()
 
-        async def recv():
-            return await self.recv(
-                self.actor_group_name, self.actor_weight_src_rank, async_op=True
-            ).async_wait()
+    async def sync_model_from_actor(self) -> int:
+        """Receive a complete staged update between inference batches."""
 
         if not self.weight_syncer.receiver_initialized():
-            await self.weight_syncer.init_receiver(self.weights.state_dict(), recv)
-        self.version = await self.weight_syncer.apply(self.weights, recv)
-        self.hf_model.model.expo2_ft = self.weights["improvement"]
+            await self.weight_syncer.init_receiver(
+                self.weights.state_dict(), self._recv_weight_bucket
+            )
+        self.version = await self.weight_syncer.apply(
+            self.weights, self._recv_weight_bucket
+        )
+        # The base policy acts alone until the first optimizer update.
+        if self.version:
+            self.hf_model.model.expo2_ft = self.weights["improvement"]
         return self.version

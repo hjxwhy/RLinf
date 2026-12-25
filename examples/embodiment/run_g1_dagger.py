@@ -52,11 +52,11 @@ def validate_online(cfg: DictConfig) -> None:
         raise ValueError(
             "G1 collection requires dashboard preview, manual labels and one synchronous action chunk per elastic step."
         )
-    if cfg.runner.get("enable_elastic_rollout", False) and (
-        "ft" in cfg or cfg.rollout.model.get("expo2_ft_follow", False)
+    if cfg.runner.get("enable_elastic_rollout", False) and cfg.rollout.model.get(
+        "expo2_ft_follow", False
     ):
         raise ValueError(
-            "Rollout recovery requires fixed weights without online updates."
+            "Rollout recovery requires fixed weights or actor-owned updates."
         )
     if "ft" not in cfg:
         return
@@ -66,6 +66,13 @@ def validate_online(cfg: DictConfig) -> None:
         "expo2_ft_follow"
     ):
         raise ValueError("Online EXPO²-FT requires actor-owned weights.")
+    if (
+        cfg.runner.get("enable_elastic_rollout", False)
+        and cfg.weight_syncer.type == "patch"
+    ):
+        if cfg.weight_syncer.get("patch") is None:
+            raise ValueError("Patch synchronization requires weight_syncer.patch.")
+        return
     if cfg.weight_syncer.type != "bucket" or cfg.weight_syncer.bucket.load_instant:
         raise ValueError("Online rollout requires staged bucket weight updates.")
 
