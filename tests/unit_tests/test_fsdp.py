@@ -2081,7 +2081,7 @@ def _check_dagger_lerobot_ranks(rank, root):
             asyncio.run(
                 actor.recv_rollout_trajectories(SimpleNamespace(get_nowait=disconnect))
             )
-            actor._recv_lerobot_thread.join(timeout=5)
+            actor._recv_thread.join(timeout=5)
         with pytest.raises(RuntimeError, match="LeRobot") as error:
             actor._skip_lerobot_training()
         if rank == 1:
@@ -2782,6 +2782,7 @@ def test_multi_turn_fsdp_logprob_gap_uses_only_response_tokens(dense):
 
 
 def _prefix_async_uneven_replay(rank, rendezvous):
+    import asyncio
     import queue
     from types import SimpleNamespace
     from unittest.mock import patch
@@ -2798,6 +2799,12 @@ def _prefix_async_uneven_replay(rank, rendezvous):
     worker = object.__new__(AsyncPrefixOffPolicyFSDPPolicy)
     worker.replay_service = PrefixReplayService(cfg)
     worker.replay_service.bind_buffers(TrajectoryReplayBuffer(), None)
+    worker.cfg = OmegaConf.create(
+        {"runner": {"enable_elastic_rollout": True}, "actor": {}}
+    )
+    worker.replay_buffer = worker.replay_service.replay_buffer
+    worker._world_size = 2
+    worker.device = torch.device("cpu")
     worker.update_schedule = PrefixUpdateSchedule(cfg)
     worker._recv_queue = queue.Queue()
     dist.init_process_group(
@@ -2824,6 +2831,10 @@ def _prefix_async_uneven_replay(rank, rendezvous):
                     )
                 worker._drain_received_trajectories()
                 dist.barrier()
+                # At the training boundary even the ready rank must yield
+                # until its peer can enter the same optimizer collectives.
+                ready = asyncio.run(worker._wait_for_replay_buffer_ready(0))
+                assert ready is (source_rank == 1)
                 metrics = worker.replay_service.collect_metrics()
                 assert metrics["replay/actor_switch_rate"] == 1.0
     finally:

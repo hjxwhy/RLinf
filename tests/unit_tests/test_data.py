@@ -4315,6 +4315,33 @@ def _online_archive_actor(tmp_path, finalize_interval):
     return actor
 
 
+def test_async_sac_zero_warmup_waits_for_first_trajectory():
+    import queue
+
+    from rlinf.workers.actor.async_fsdp_sac_policy_worker import (
+        AsyncEmbodiedSACFSDPPolicy,
+    )
+
+    actor = object.__new__(AsyncEmbodiedSACFSDPPolicy)
+    actor.cfg = OmegaConf.create({"runner": {}, "actor": {}})
+    actor.replay_buffer = TrajectoryReplayBuffer()
+    actor.demo_buffer = None
+    actor._recv_queue = queue.Queue()
+
+    async def run():
+        ready = asyncio.create_task(actor._wait_for_replay_buffer_ready(0))
+        await asyncio.sleep(0)
+        assert not ready.done()
+        actor._recv_queue.put(_scalar_trajectory(1))
+        assert await asyncio.wait_for(ready, timeout=5)
+        assert len(actor.replay_buffer) == 1
+
+    try:
+        asyncio.run(run())
+    finally:
+        actor.replay_buffer.close()
+
+
 @pytest.mark.placement
 def test_dagger_replay_stops_without_a_final_shard():
     """The receiver must exit even after the last producer went offline."""

@@ -946,6 +946,8 @@ class AsyncRLTACFSDPPolicy(
     async def run_training(self):
         if not self.use_rlt_schedule:
             mean_metric_dict = await super().run_training()
+            if not mean_metric_dict:
+                return {}
             replay_metrics = getattr(self, "_last_replay_metrics", {})
             if replay_metrics:
                 mean_metric_dict = {**mean_metric_dict, **replay_metrics}

@@ -22,10 +22,11 @@ from rlinf.scheduler import Worker
 from rlinf.utils.metric_utils import (
     append_to_dict,
 )
+from rlinf.workers.actor.async_replay import AsyncReplayMixin
 from rlinf.workers.actor.fsdp_sac_policy_worker import EmbodiedSACFSDPPolicy
 
 
-class AsyncEmbodiedSACFSDPPolicy(EmbodiedSACFSDPPolicy):
+class AsyncEmbodiedSACFSDPPolicy(AsyncReplayMixin, EmbodiedSACFSDPPolicy):
     should_stop = False
 
     async def recv_rollout_trajectories(self, input_channel):
@@ -43,6 +44,8 @@ class AsyncEmbodiedSACFSDPPolicy(EmbodiedSACFSDPPolicy):
             self._recv_rollout_thread.start()
 
     def _recv_rollout_thread_main(self, input_channel):
+        if self.cfg.runner.get("enable_elastic_rollout", False):
+            return super()._recv_rollout_thread_main(input_channel)
         split_num = self._rollout_geometry.shards_per_actor()
         while not self.should_stop:
             for _ in range(split_num):
@@ -77,15 +80,6 @@ class AsyncEmbodiedSACFSDPPolicy(EmbodiedSACFSDPPolicy):
             if len(intervene_traj_list) > 0:
                 self.demo_buffer.add_trajectories(intervene_traj_list)
 
-    async def _wait_for_replay_buffer_ready(self, min_buffer_size: int):
-        while True:
-            self._drain_received_trajectories(
-                max_trajectories=self.cfg.actor.get("recv_drain_max_trajectories", 1024)
-            )
-            if await self.replay_buffer.is_ready_async(min_buffer_size):
-                return
-            await asyncio.sleep(1)
-
     @Worker.timer("run_training")
     async def run_training(self):
         """SAC training using replay buffer"""
@@ -95,7 +89,10 @@ class AsyncEmbodiedSACFSDPPolicy(EmbodiedSACFSDPPolicy):
 
         # Check if replay buffer has enough samples
         min_buffer_size = self.cfg.algorithm.replay_buffer.get("min_buffer_size", 100)
-        await self._wait_for_replay_buffer_ready(min_buffer_size)
+        if not await self._wait_for_replay_buffer_ready(
+            min_buffer_size, self.demo_buffer
+        ):
+            return {}
 
         torch.distributed.barrier()
 

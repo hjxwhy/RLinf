@@ -248,6 +248,8 @@ class AsyncPrefixOffPolicyFSDPPolicy(
 
         if not self.update_schedule.enabled:
             mean_metrics = await super().run_training()
+            if not mean_metrics:
+                return {}
             return {**mean_metrics, **self.replay_service.collect_metrics()}
 
         if self.cfg.actor.get("enable_offload", False):

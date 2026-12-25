@@ -21,10 +21,11 @@ import torch
 
 from rlinf.scheduler import Channel, Worker
 from rlinf.utils.metric_utils import append_to_dict
+from rlinf.workers.actor.async_replay import AsyncReplayMixin
 from rlinf.workers.actor.fsdp_dagger_policy_worker import EmbodiedDAGGERFSDPPolicy
 
 
-class AsyncEmbodiedDAGGERFSDPPolicy(EmbodiedDAGGERFSDPPolicy):
+class AsyncEmbodiedDAGGERFSDPPolicy(AsyncReplayMixin, EmbodiedDAGGERFSDPPolicy):
     should_stop = False
     _recv_thread: threading.Thread | None = None
     _recv_queue: queue.Queue | None = None
@@ -67,14 +68,6 @@ class AsyncEmbodiedDAGGERFSDPPolicy(EmbodiedDAGGERFSDPPolicy):
                 self._lerobot_recv_error = exc
                 self._logger.exception("Online LeRobot receiver stopped.")
 
-    def _recv_rollout_thread_main(self, input_channel):
-        # Producers can go offline without sending a final shard.
-        while not self.should_stop:
-            try:
-                self._recv_queue.put(input_channel.get_nowait())
-            except asyncio.QueueEmpty:
-                time.sleep(0.1)
-
     def _drain_received_trajectories(self, max_trajectories: int | None = None):
         if self._recv_queue is None:
             return
@@ -92,15 +85,6 @@ class AsyncEmbodiedDAGGERFSDPPolicy(EmbodiedDAGGERFSDPPolicy):
         if recv_list:
             self.recv_buffer_rollout_trajectories(recv_list)
 
-    async def _wait_for_replay_buffer_ready(self, min_buffer_size: int):
-        while True:
-            self._drain_received_trajectories(
-                max_trajectories=self.cfg.actor.get("recv_drain_max_trajectories", 1024)
-            )
-            if await self.replay_buffer.is_ready_async(min_buffer_size):
-                return
-            await asyncio.sleep(1)
-
     @Worker.timer("run_training")
     async def run_training(self):
         """Run async DAgger updates with replay-buffer samples."""
@@ -112,7 +96,8 @@ class AsyncEmbodiedDAGGERFSDPPolicy(EmbodiedDAGGERFSDPPolicy):
             min_buffer_size = self.cfg.algorithm.replay_buffer.get(
                 "min_buffer_size", 100
             )
-            await self._wait_for_replay_buffer_ready(min_buffer_size)
+            if not await self._wait_for_replay_buffer_ready(min_buffer_size):
+                return {}
         elif self._skip_lerobot_training():
             return {}
 

@@ -179,6 +179,7 @@ jobs:
               - 'rlinf/workers/env/env_worker.py'
               - 'rlinf/workers/env/rtc_env_worker.py'
               - 'rlinf/workers/actor/embodied_fsdp_actor_worker.py'
+              - 'rlinf/workers/actor/async_replay.py'
               - 'rlinf/workers/actor/async_ppo_fsdp_worker.py'
               - 'rlinf/workers/actor/fsdp_actor_worker_pipeline.py'
               - 'rlinf/workers/rollout/hf/__init__.py'
@@ -986,6 +987,7 @@ jobs:
               - 'rlinf/algorithms/rewards/math/**'
               - 'examples/reasoning/**'
             scheduler_elastic_scaling: &scheduler_elastic_scaling
+              - 'rlinf/workers/actor/async_replay.py'
               - 'tests/unit_tests/scheduler_spec.py'
               - 'tests/e2e_tests/elastic_scaling/**'
             scheduler_test_filter: &scheduler
