@@ -19,7 +19,9 @@ from typing import TYPE_CHECKING, Union
 
 from omegaconf.dictconfig import DictConfig
 
+from rlinf.data.schema.elastic_rollout import PolicyVersion
 from rlinf.runners.async_weight_sync_mixin import AsyncWeightSyncMixin
+from rlinf.runners.elastic_weight_sync import ElasticWeightSync
 from rlinf.runners.embodied_runner import EmbodiedRunner
 from rlinf.scheduler import Channel, ErrorPolicy
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
@@ -137,13 +139,23 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
         reward_handle: Handle | None = None
         actor_handle: Handle | None = None
         elastic = self.cfg.runner.get("enable_elastic_env", False)
+        recover = self.cfg.runner.get("enable_elastic_rollout", False)
+        weights = (
+            ElasticWeightSync(
+                self.actor, self.rollout, no_wait=self.sync_weight_no_wait
+            )
+            if recover
+            else None
+        )
         try:
-            self.rollout.set_global_step(self.global_step).wait()
+            if not recover:
+                self.rollout.set_global_step(self.global_step).wait()
             if not elastic:
                 self.env.set_global_step(self.global_step).wait()
-            # Rollout must start from the actor's exact initial/resumed weights, so
-            # this first sync always blocks even when overlap is enabled.
-            self.update_rollout_weights()
+            # Elastic replicas initialize inside generate and cannot serve until
+            # their first publication. Static groups synchronize before generate.
+            if weights is None:
+                self.update_rollout_weights()
 
             env = (
                 self.env.on_error(ErrorPolicy.RECOVER_OR_PRUNE) if elastic else self.env
@@ -154,7 +166,12 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
                 reward_channel=self.reward_channel,
                 metric_channel=self.env_metric_channel,
             )
-            rollout_handle = self.rollout.generate(
+            rollout = (
+                self.rollout.on_error(ErrorPolicy.RECOVER_OR_PRUNE)
+                if recover
+                else self.rollout
+            )
+            rollout_handle = rollout.generate(
                 input_channel=self.rollout_channel,
                 output_channel=self.env_channel,
                 actor_channel=self.actor_channel,
@@ -169,7 +186,18 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
                 input_channel=self.actor_channel
             )
 
+            skip_step = True
             while self.global_step < self.max_steps:
+                if weights is not None:
+                    if rollout_handle.done():
+                        rollout_handle.wait()
+                        raise RuntimeError("Rollout stopped before training completed.")
+                    if skip_step or weights.receipt_ready:
+                        weights.publish(
+                            PolicyVersion(self.global_step),
+                            self.rollout_channel,
+                            self.actor_channel,
+                        )
                 # Use the step we're ABOUT to run as the profiling key, mirroring
                 # ``EmbodiedRunner.run`` which gates before ``self.global_step += 1``.
                 profiled_step = (
@@ -189,9 +217,16 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
                     if not skip_step:
                         self.global_step += 1
                         if self.global_step % self.weight_sync_interval == 0:
-                            self.update_rollout_weights(
-                                no_wait=self.sync_weight_no_wait
-                            )
+                            if weights is not None:
+                                weights.publish(
+                                    PolicyVersion(self.global_step),
+                                    self.rollout_channel,
+                                    self.actor_channel,
+                                )
+                            else:
+                                self.update_rollout_weights(
+                                    no_wait=self.sync_weight_no_wait
+                                )
 
                         training_metrics = {
                             f"train/{k}": v
@@ -304,7 +339,10 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
                     self._close_profiling_window(profiled_step)
 
             # Let any in-flight non-blocking sync land before the workers go away.
-            self.drain_pending_rollout_weight_sync()
+            if weights is not None:
+                weights.drain()
+            else:
+                self.drain_pending_rollout_weight_sync()
 
         finally:
             try:
@@ -334,7 +372,11 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
             if handle is None:
                 continue
             try:
-                if elastic and group is self.env:
+                if group is self.rollout and self.cfg.runner.get(
+                    "enable_elastic_rollout", False
+                ):
+                    group.shutdown()
+                elif elastic and group is self.env:
                     # Shutdown cancels pending replays. Its interact handle can
                     # therefore fail even on a normal exit.
                     group.shutdown()

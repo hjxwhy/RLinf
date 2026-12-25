@@ -79,10 +79,15 @@ class EmbodiedRunner:
         session_router=None,
     ):
         self.cfg = cfg
-        if cfg.runner.get("enable_elastic_rollout", False):
-            raise ValueError(
-                "Rollout recovery currently requires fixed weights in CollectionRunner."
-            )
+        recover = cfg.runner.get("enable_elastic_rollout", False)
+        if recover:
+            if (
+                not cfg.runner.get("enable_elastic_env", False)
+                or session_server is not None
+            ):
+                raise ValueError(
+                    "Rollout recovery requires elastic environments with independent rollout replicas."
+                )
 
         if (
             cfg.runner.get("enable_elastic_env", False)
@@ -128,7 +133,7 @@ class EmbodiedRunner:
 
         # Data channels
         if self.session_server is None:
-            self.env_channel = Channel.create("Env")
+            self.env_channel = None if recover else Channel.create("Env")
             self.rollout_channel = Channel.create("Rollout")
             self.session_req_channel = None
             self.session_resp_channel = None
@@ -150,7 +155,13 @@ class EmbodiedRunner:
                 cfg=self.cfg,
                 producers=[self._rollout_data_worker],
                 consumers=[self.actor],
+                hook_options={"initial_version": 0, "driver_sync": True}
+                if recover
+                else None,
             )
+            if recover:
+                # An action receipt and its trajectory commit share one owner.
+                self.env_channel = self.actor_channel
         if self.reward is not None:
             self.reward_channel = Channel.create("Reward")
         else:
@@ -220,7 +231,11 @@ class EmbodiedRunner:
         # create worker in order to decrease the maximum memory usage
         env_proxy_bound = False
         try:
-            rollout_handle = self.rollout.init_worker()
+            rollout_handle = (
+                None
+                if self.cfg.runner.get("enable_elastic_rollout", False)
+                else self.rollout.init_worker()
+            )
             session_handle = (
                 self.session_server.init_worker()
                 if self.session_server is not None
@@ -236,7 +251,8 @@ class EmbodiedRunner:
             if self.reward is not None:
                 self.reward.init_worker().wait()
 
-            rollout_handle.wait()
+            if rollout_handle is not None:
+                rollout_handle.wait()
             if session_handle is not None:
                 session_handle.wait()
             if self.session_server is not None:

@@ -31,6 +31,7 @@ from rlinf.algorithms.utils import (
     safe_normalize,
 )
 from rlinf.config import SupportedModel, torch_dtype_from_precision
+from rlinf.data.schema.elastic_rollout import RolloutReady
 from rlinf.data.schema.embodied_trajectory import RolloutGeometry
 from rlinf.data.schema.embodied_types import Trajectory, batch_format
 from rlinf.data.storage.lerobot import resolve_lerobot_repo_id
@@ -71,6 +72,7 @@ from rlinf.utils.utils import (
     compute_trajectory_loss_mask,
     masked_mean,
 )
+from rlinf.workers.actor.elastic_weights import ElasticWeightSender
 
 
 def _reshape_recompute_logprob_gap(
@@ -92,7 +94,7 @@ def _reshape_recompute_logprob_gap(
     return logprob_gap
 
 
-class EmbodiedFSDPActor(FSDPModelManager, Worker):
+class EmbodiedFSDPActor(ElasticWeightSender, FSDPModelManager, Worker):
     """FSDP-backed actor worker for embodied RL policy training.
 
     Owns the sharded embodied policy model, optimizer, and weight syncer.
@@ -242,7 +244,14 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         return self.get_model_state_dict(cpu_offload=False, full_state_dict=False)
 
     @Worker.timer("actor/sync_model_to_rollout")
-    async def sync_model_to_rollout(self) -> None:
+    async def sync_model_to_rollout(
+        self,
+        targets: tuple[RolloutReady, ...] | None = None,
+        *,
+        patch_metadata: dict | None = None,
+        background: bool = False,
+    ) -> None:
+        """Gather on every actor rank, then broadcast or stream to ready replicas."""
         if self.enable_offload:
             if not self.is_optimizer_offloaded:
                 self.offload_optimizer()
@@ -282,6 +291,16 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     cpu_offload=True,
                     version=self.get_rollout_sync_version(),
                 )
+        elif targets is not None:
+            await self._sync_to_replicas(
+                targets,
+                state_dict,
+                self.param_names_need_sync,
+                self.get_rollout_sync_version(),
+                patch_metadata,
+                is_sender=self._is_weight_sender,
+                background=background,
+            )
         elif self.rollout_backend in ("huggingface", "phyai"):
 
             async def send_func(data):

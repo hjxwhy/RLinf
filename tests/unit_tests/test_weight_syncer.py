@@ -28,6 +28,12 @@ from omegaconf import OmegaConf
 from torch.distributed.tensor.placement_types import Partial, Replicate, Shard
 
 from rlinf.config import validate_weight_sync_overlap_cfg
+from rlinf.data.schema.elastic_rollout import (
+    PatchReady,
+    PolicyVersion,
+    RolloutReady,
+    SyncWeights,
+)
 from rlinf.data.schema.embodied_types import EnvOutput, EnvTransition
 from rlinf.envs.layout import EnvAssignment
 from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
@@ -56,6 +62,7 @@ from rlinf.hybrid_engines.weight_syncer.patch_syncer import (
 from rlinf.runners.async_embodied_runner import AsyncEmbodiedRunner
 from rlinf.runners.async_ppo_embodied_runner import AsyncPPOEmbodiedRunner
 from rlinf.runners.async_weight_sync_mixin import AsyncWeightSyncMixin
+from rlinf.runners.elastic_weight_sync import ElasticWeightSync
 from rlinf.scheduler import AcceleratorType, Worker
 from rlinf.utils.env_helpers import SmoothInterveneController  # noqa: E402
 from rlinf.utils.utils import collect_param_names_need_sync
@@ -394,6 +401,58 @@ def test_patch_weight_syncer_rebases_after_missing_an_update():
 
     with torch.no_grad():
         asyncio.run(run())
+
+
+def test_elastic_patch_rebases_on_late_receipt_and_replacement():
+    a, b, replacement = RolloutReady(0, 1), RolloutReady(1, 1), RolloutReady(1, 2)
+    actor, requests, episodes = MagicMock(), MagicMock(), MagicMock()
+    rollout = SimpleNamespace(worker_info_list=[a, b])
+    sync = ElasticWeightSync(actor, rollout, no_wait=True)
+    layout = {"ordered_keys": ["weight"]}
+    delivery = actor.wait_weight_send.return_value
+
+    def ack(replica, step, metadata=None):
+        marker = SyncWeights(replica, None, step)
+        handle = MagicMock()
+        handle.done.return_value = True
+        handle.wait.return_value = (
+            marker if metadata is None else PatchReady(marker, metadata)
+        )
+        return handle
+
+    def publish(step, *receipts):
+        episodes.get.return_value = rollout.worker_info_list
+        requests.get.side_effect = receipts
+        actor.sync_model_to_rollout.reset_mock()
+        sync.publish(PolicyVersion(step), requests, episodes)
+
+    publish(0, ack(a, 0, layout), ack(b, 0, layout))
+    actor.sync_model_to_rollout.assert_called_once_with((a, b), patch_metadata=layout)
+    publish(1, ack(a, 1), ack(b, 1))
+    actor.sync_model_to_rollout.assert_called_once_with((a, b), background=True)
+    delivery.done.return_value = False
+    publish(2)
+    actor.sync_model_to_rollout.assert_not_called()
+    assert episodes.put.call_count == 2
+    delivery.done.return_value = True
+    late = ack(b, 3)
+    late.done.return_value = False
+    publish(3, ack(a, 3), late)
+    actor.sync_model_to_rollout.assert_called_once_with((a,), patch_metadata=layout)
+    late.done.return_value = True
+    publish(4, ack(a, 4))
+    actor.sync_model_to_rollout.assert_called_once_with((b, a), patch_metadata=layout)
+    rollout.worker_info_list = [a, replacement]
+    publish(5, ack(b, 5, {"stale": True}), ack(a, 5), ack(replacement, 5, layout))
+    actor.sync_model_to_rollout.assert_called_once_with(
+        (a, replacement), patch_metadata=layout
+    )
+    publish(6, ack(replacement, 6), ack(a, 6))
+    actor.sync_model_to_rollout.assert_called_once_with(
+        (replacement, a), background=True
+    )
+    sync.drain()
+    assert delivery.wait.call_count == 2
 
 
 def test_patch_weight_syncer_roundtrip_delta_enabled():

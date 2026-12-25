@@ -92,7 +92,10 @@ def main(cfg) -> None:
     # Create rollout worker group
     rollout_placement = component_placement.get_strategy("rollout")
     rollout_group = AsyncMultiStepRolloutWorker.create_group(cfg).launch(
-        cluster, name=cfg.rollout.group_name, placement_strategy=rollout_placement
+        cluster,
+        name=cfg.rollout.group_name,
+        placement_strategy=rollout_placement,
+        **AsyncMultiStepRolloutWorker.recovery_options(cfg),
     )
 
     # Create env worker group
