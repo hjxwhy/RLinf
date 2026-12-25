@@ -890,8 +890,15 @@ class PatchWeightSyncer(WeightSyncer):
         state_dict: dict[str, torch.Tensor | DTensor],
         receiver_dtypes: dict[str, torch.dtype],
         send: SendFn,
+        version: int | None = None,
     ) -> None:
-        selected_weights = self._select_init_sync_weights(state_dict)
+        # A replacement has no trusted baseline, even when the initial
+        # non-elastic handshake only synchronizes selected prefixes.
+        selected_weights = (
+            self._select_init_sync_weights(state_dict)
+            if version is None
+            else list(state_dict.items())
+        )
         for key, _ in selected_weights:
             if key not in receiver_dtypes:
                 raise ValueError(
@@ -903,7 +910,7 @@ class PatchWeightSyncer(WeightSyncer):
 
         for bucket in iter_named_tensor_buckets(
             selected_weights,
-            0,
+            0 if version is None else version,
             bucket_size=self.init_sync_bucket_size,
             bucket_device=self.transport_device,
             dtype_resolver=lambda key, _dtype: receiver_dtypes[key],
@@ -948,15 +955,17 @@ class PatchWeightSyncer(WeightSyncer):
         self,
         state_dict: dict[str, torch.Tensor | DTensor],
         recv: RecvFn,
-    ) -> None:
-        bucket = await recv()
+        bucket: dict[str, torch.Tensor] | None = None,
+    ) -> int:
+        if bucket is None:
+            bucket = await recv()
         if not isinstance(bucket, dict):
             raise TypeError(
                 "Patch init sync receiver expected a bucket payload dictionary"
             )
 
         total_buckets = int(bucket.pop(BucketWeightSyncer._TOTAL_BUCKETS_KEY).item())
-        bucket.pop(BucketWeightSyncer._SYNCER_VERSION_KEY)
+        version = int(bucket.pop(BucketWeightSyncer._SYNCER_VERSION_KEY).item())
         fallback_keepalive: list[torch.Tensor] = []
         fallback_keepalive.extend(self._apply_init_weight_bucket(state_dict, bucket))
 
@@ -971,6 +980,7 @@ class PatchWeightSyncer(WeightSyncer):
             )
         Worker.torch_platform.current_stream().synchronize()
         fallback_keepalive.clear()
+        return version
 
     async def init_sender(
         self,
@@ -984,18 +994,34 @@ class PatchWeightSyncer(WeightSyncer):
         if recv is None:
             raise ValueError("PatchWeightSyncer sender init requires a recv function")
 
+        await self._initialize_sender(
+            state_dict, param_names_need_sync, send, await recv(), is_sender, None
+        )
+
+    async def _initialize_sender(
+        self,
+        state_dict: dict[str, torch.Tensor | DTensor],
+        param_names_need_sync: list[str],
+        send: SendFn,
+        metadata: dict,
+        is_sender: bool,
+        version: int | None,
+    ) -> None:
         self._active_sender = is_sender
-        metadata = await recv()
         self.ordered_keys = metadata["ordered_keys"]
         self.original_shapes = metadata["original_shapes"]
         self.param_names_need_sync = param_names_need_sync
         receiver_dtypes = metadata["receiver_dtypes"]
-
         if set(state_dict.keys()) != set(self.ordered_keys):
             raise ValueError("Sender state dict keys do not match receiver keys")
 
-        if self.init_sync_enabled:
-            await self._sync_init_weights(state_dict, receiver_dtypes, send)
+        # The previous snapshot cannot be reused after a membership change.
+        # Release it before streaming buckets or allocating the new snapshot.
+        self._sender_initialized = False
+        self.patch_builder = None
+        self.snapshot = None
+        if self.init_sync_enabled or version is not None:
+            await self._sync_init_weights(state_dict, receiver_dtypes, send, version)
 
         with torch.no_grad():
             snapshot: dict[str, torch.Tensor] = {}
@@ -1059,6 +1085,12 @@ class PatchWeightSyncer(WeightSyncer):
         if send is None:
             raise ValueError("PatchWeightSyncer receiver init requires a send function")
 
+        await send(self._receiver_metadata(state_dict))
+        if self.init_sync_enabled:
+            await self._apply_init_weights(state_dict, recv)
+        self._receiver_initialized = True
+
+    def _receiver_metadata(self, state_dict: dict[str, torch.Tensor | DTensor]) -> dict:
         self.ordered_keys = []
         self.original_shapes = {}
         receiver_dtypes: dict[str, torch.dtype] = {}
@@ -1068,16 +1100,31 @@ class PatchWeightSyncer(WeightSyncer):
             self.original_shapes[key] = original_shape
             receiver_dtypes[key] = value_2dview.dtype
 
-        await send(
-            {
-                "ordered_keys": self.ordered_keys,
-                "original_shapes": self.original_shapes,
-                "receiver_dtypes": receiver_dtypes,
-            }
-        )
-        if self.init_sync_enabled:
-            await self._apply_init_weights(state_dict, recv)
+        return {
+            "ordered_keys": self.ordered_keys,
+            "original_shapes": self.original_shapes,
+            "receiver_dtypes": receiver_dtypes,
+        }
+
+    def prepare_replica(self, state_dict: dict[str, torch.Tensor]) -> dict:
+        """Return the receiver layout for the first elastic rendezvous."""
+        metadata = self._receiver_metadata(state_dict)
         self._receiver_initialized = True
+        return metadata
+
+    async def sync_full(
+        self,
+        state_dict: dict[str, torch.Tensor | DTensor],
+        param_names_need_sync: list[str],
+        send: SendFn,
+        version: int,
+        metadata: dict,
+        is_sender: bool = True,
+    ) -> None:
+        """Publish a complete baseline and seed one shared patch snapshot."""
+        await self._initialize_sender(
+            state_dict, param_names_need_sync, send, metadata, is_sender, version
+        )
 
     @torch.no_grad()
     def create_patch(
@@ -1111,7 +1158,10 @@ class PatchWeightSyncer(WeightSyncer):
             "Snapshot info not initialized"
         )
 
-        payload: WeightPatchTransport = await recv()
+        payload = await recv()
+        # The sender can only decide to rebase after the ready cohort is known.
+        if isinstance(payload, dict):
+            return await self._apply_init_weights(model.state_dict(), recv, payload)
 
         fallback_keepalive: list[torch.Tensor] = []
         if self.transport_device.type == Worker.torch_device_type:

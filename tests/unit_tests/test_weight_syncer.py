@@ -351,6 +351,51 @@ def test_downscale_nonnegative_indices_selects_expected_dtype():
     assert large.dtype == torch.int64
 
 
+def test_patch_weight_syncer_rebases_after_missing_an_update():
+    device = _get_cuda_device()
+    model = _make_model(device)
+    copies = [_make_model(device) for _ in range(2)]
+    sender = PatchWeightSyncer(transport_device="cpu", init_sync_bucket_size=16)
+    receivers = [PatchWeightSyncer(transport_device="cpu") for _ in copies]
+    layouts = [r.prepare_replica(m.state_dict()) for r, m in zip(receivers, copies)]
+    assert layouts[0] == layouts[1]
+    names = _get_param_names_need_sync(model)
+
+    async def publish(version, participants, full):
+        queues = [_InMemoryTransport() for _ in copies]
+
+        async def send(packet):
+            for i in participants:
+                # Receivers own the bucket metadata after transport.
+                await queues[i].send(
+                    packet.copy() if isinstance(packet, dict) else packet
+                )
+
+        if full:
+            await sender.sync_full(model.state_dict(), names, send, version, layouts[0])
+        else:
+            await sender.sync(model.state_dict(), send, version)
+        for i in participants:
+            assert await receivers[i].apply(copies[i], queues[i].recv) == version
+            _assert_state_dict_equal(model.state_dict(), copies[i].state_dict())
+
+    async def run():
+        await publish(0, (0, 1), True)
+        model.linear.weight[0, 0].add_(1)
+        await publish(1, (0, 1), False)
+        model.scalar_buf.add_(2)
+        await publish(2, (0,), True)
+        assert copies[1].scalar_buf.item() != model.scalar_buf.item()
+        # A delayed replica needs the missing buffer even if the learner
+        # publishes the same algorithm version twice.
+        await publish(2, (0, 1), True)
+        model.linear.bias[1].sub_(0.5)
+        await publish(3, (0, 1), False)
+
+    with torch.no_grad():
+        asyncio.run(run())
+
+
 def test_patch_weight_syncer_roundtrip_delta_enabled():
     device = _get_cuda_device()
     sender_model = _make_model(device)
