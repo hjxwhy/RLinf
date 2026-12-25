@@ -66,8 +66,7 @@ class CollectionRunner:
         with ExitStack() as stack:
             requests = Channel.create("Rollout")
             stack.callback(requests.close)
-            replies = Channel.create("Env")
-            stack.callback(replies.close)
+            recover = self.cfg.runner.get("enable_elastic_rollout", False)
             episodes = Channel.create(
                 "Actor",
                 node_rank=0,
@@ -78,14 +77,25 @@ class CollectionRunner:
                 consumers=[self.actor],
             )
             stack.callback(episodes.close)
+            if recover:
+                replies = episodes
+            else:
+                replies = Channel.create("Env")
+                stack.callback(replies.close)
             stack.callback(self.actor.shutdown)
             stack.callback(self.rollout.shutdown)
             stack.callback(self._shutdown_env)
 
-            rollout_fingerprint = self.rollout.init_worker().wait()[0]
+            rollout_fingerprint = (
+                None if recover else self.rollout.init_worker().wait()[0]
+            )
             initial_weights = self.actor.init_worker().wait()[0]
             stack.callback(lambda: self.actor.finish().wait())
             if initial_weights is not None:
+                if recover:
+                    raise ValueError(
+                        "Rollout recovery requires fixed checkpoint weights."
+                    )
                 fingerprint, version = initial_weights
                 if rollout_fingerprint != fingerprint:
                     raise ValueError(
@@ -95,7 +105,12 @@ class CollectionRunner:
                     self._sync(version)
 
             receiving = self.actor.recv_rollout_trajectories(episodes)
-            generating = self.rollout.generate(requests, replies, episodes, None)
+            rollout = (
+                self.rollout.on_error(ErrorPolicy.RECOVER_OR_PRUNE)
+                if recover
+                else self.rollout
+            )
+            generating = rollout.generate(requests, replies, episodes, None)
             interacting = self.env.on_error(ErrorPolicy.RECOVER_OR_PRUNE).interact(
                 replies, requests, None, None
             )
@@ -107,15 +122,24 @@ class CollectionRunner:
                     version = receiving.wait()[0]
                     if version is None:
                         raise RuntimeError("Actor stopped before the environments.")
+                    if recover:
+                        raise ValueError(
+                            "Cannot update weights during fixed-policy collection."
+                        )
                     self._sync(version)
                     receiving = self.actor.recv_rollout_trajectories(episodes)
                 time.sleep(0.05)
             interacting.wait()
 
-            # Each env has acknowledged its last request. Only the shared rollout
-            # can still enqueue episodes, including a final manual label.
-            requests.put(EndOfStream(), key=0)
-            generating.wait()
+            # Recoverable streams already acknowledged all final transitions.
+            # Shutdown cancels outstanding replicas, even on absent nodes.
+            if recover:
+                # Release idle P2P gets without waiting for an offline replica.
+                for worker in list(self.rollout.worker_info_list):
+                    requests.put(EndOfStream(), key=worker.rank)
+            else:
+                requests.put(EndOfStream(), key=0)
+                generating.wait()
             episodes.put(EndOfStream())
             while receiving.wait()[0] is not None:
                 receiving = self.actor.recv_rollout_trajectories(episodes)

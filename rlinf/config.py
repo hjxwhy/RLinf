@@ -2702,6 +2702,10 @@ def validate_embodied_cfg(cfg):
                     "cluster.component_placement.reward_server."
                 )
 
+    if cfg.runner.get("enable_elastic_rollout", False) and not cfg.runner.get(
+        "enable_elastic_env", False
+    ):
+        raise ValueError("Rollout recovery requires runner.enable_elastic_env.")
     if cfg.runner.get("enable_elastic_env", False):
         if enable_eval or stage_num != 1:
             raise ValueError(
@@ -2793,9 +2797,12 @@ def validate_embodied_cfg(cfg):
             cfg.runner.get("enable_elastic_env", False)
             and cfg.env.train.total_num_envs != env_world_size
         ):
-            raise ValueError(
-                "Elastic env training requires one environment per worker."
-            )
+            rollout_size = component_placement.get_world_size("rollout")
+            if cfg.env.train.total_num_envs % rollout_size:
+                raise ValueError(
+                    f"Elastic batch size {cfg.env.train.total_num_envs} must be "
+                    f"divisible by the number of rollout workers ({rollout_size})."
+                )
         assert cfg.env.train.total_num_envs > 0, (
             "Total number of parallel environments for training must be greater than 0"
         )
@@ -2814,6 +2821,14 @@ def validate_embodied_cfg(cfg):
         for env_path, train_env_cfg in EnvLayout.env_cfgs(
             cfg.env.train, "env.train"
         ).items():
+            if (
+                cfg.runner.get("enable_elastic_env", False)
+                and train_envs_per_stage != 1
+                and train_env_cfg.env_type == SupportedEnvType.REAL.value
+            ):
+                raise ValueError(
+                    f"{env_path} requires one real environment per elastic worker."
+                )
             assert train_envs_per_stage % train_env_cfg.group_size == 0, (
                 "env.train.total_num_envs // env_world_size // rollout.pipeline_stage_num "
                 f"must be divisible by {env_path}.group_size"

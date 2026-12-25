@@ -57,6 +57,7 @@ from rlinf.scheduler.channel import (
     register_collector,
 )
 from rlinf.scheduler.channel.channel import DEFAULT_KEY
+from rlinf.scheduler.channel.hooks import Dispatcher
 from rlinf.scheduler.worker.routing import CommMapper
 from rlinf.utils.distributed import masked_stats, normalize_from_stats
 from rlinf.utils.logging import get_logger
@@ -237,14 +238,15 @@ class TrajectoryCollector(Collector):
             TrajectoryMode.LEROBOT: LerobotOutput,
         }
         output_cls = output_types[self.plan.mode]
+        self._source_batch_size = (
+            ctx.cfg.env.train.total_num_envs // self.plan.geometry.source_count
+        )
         if self._elastic:
             self._output_cls = output_cls
             self._cfg = ctx.cfg
             self._streams: dict[int, tuple[int, ChunkJoiner, TrajectoryOutput]] = {}
         else:
-            self._joiner = ChunkJoiner(
-                ctx.cfg.env.train.total_num_envs // self.plan.geometry.source_count
-            )
+            self._joiner = ChunkJoiner(self._source_batch_size)
             self._output = output_cls(ctx.cfg, self.plan.geometry)
 
     def collect(self, item: Any, key: str) -> Iterable[CollectedItem]:
@@ -254,6 +256,13 @@ class TrajectoryCollector(Collector):
             yield DEFAULT_KEY, None
             return
         if self._elastic:
+            # Decode each shard before splitting or merging the image batch.
+            if isinstance(item, EnvPart) and item.transition.episode_data is not None:
+                data = item.transition.episode_data
+                data["initial_observation"] = decompress_obs(
+                    data["initial_observation"]
+                )
+                data["obs_list"] = [decompress_obs(obs) for obs in data["obs_list"]]
             # A merged inference batch can contain different generations of
             # different producers. Retire only the replaced source's state.
             parts = item.split() if len(item.sources) > 1 else [item]
@@ -263,7 +272,7 @@ class TrajectoryCollector(Collector):
                 if stream is None or producer.generation > stream[0]:
                     stream = (
                         producer.generation,
-                        ChunkJoiner(1),
+                        ChunkJoiner(self._source_batch_size),
                         self._output_cls(self._cfg, self.plan.geometry),
                     )
                     self._streams[producer.rank] = stream
@@ -276,12 +285,6 @@ class TrajectoryCollector(Collector):
         self, item: TrajectoryPart, joiner: ChunkJoiner, output: TrajectoryOutput
     ) -> Iterator[CollectedItem]:
         for chunk in joiner.push(item):
-            data = chunk.env.transition.episode_data
-            if self._elastic and data is not None:
-                data["initial_observation"] = decompress_obs(
-                    data["initial_observation"]
-                )
-                data["obs_list"] = [decompress_obs(obs) for obs in data["obs_list"]]
             # Commit join state only after accumulation/materialization succeeds.
             outputs = list(output.emit(chunk))
             joiner.acknowledge(chunk.key)
@@ -291,10 +294,14 @@ class TrajectoryCollector(Collector):
 def select_trajectory_collector(cfg: DictConfig) -> type[TrajectoryCollector]:
     """Validate the configured mode and return the one public collector."""
     TrajectoryPlan.mode_from_cfg(cfg)
+    if cfg.runner.get("enable_elastic_rollout", False):
+        from rlinf.data.schema.elastic_rollout import RolloutCollector
+
+        return RolloutCollector
     return TrajectoryCollector
 
 
-def select_trajectory_dispatcher(cfg: DictConfig) -> str | None:
+def select_trajectory_dispatcher(cfg: DictConfig) -> str | type[Dispatcher] | None:
     """Return the dispatcher used for actor-facing trajectory output.
 
     Whole trajectories and LeRobot episode shards share one queue key. Dealing
@@ -308,9 +315,13 @@ def select_trajectory_dispatcher(cfg: DictConfig) -> str | None:
         cfg: The run configuration.
 
     Returns:
-        The registered dispatcher name, or ``None`` for pipeline output.
+        A dispatcher name or class, or ``None`` for pipeline output.
     """
     mode = TrajectoryPlan.mode_from_cfg(cfg)
+    if cfg.runner.get("enable_elastic_rollout", False):
+        from rlinf.data.schema.elastic_rollout import RolloutDispatcher
+
+        return RolloutDispatcher
     return None if mode is TrajectoryMode.PIPELINE else "least_loaded"
 
 

@@ -74,7 +74,9 @@ class EnvWorker(Worker):
         """Start this rank in the interpreter of the simulator it hosts."""
         del args, kwargs
         if cfg.get("runner", {}).get("enable_elastic_env", False):
-            world_size = cfg.env.train.total_num_envs
+            world_size = EmbodiedComponentPlacement(cfg, Cluster()).get_world_size(
+                "env"
+            )
         return resolve_env_worker_interpreter(cfg, rank, world_size)
 
     # Class-level default so the observation send path is safe even when the
@@ -178,7 +180,9 @@ class EnvWorker(Worker):
         self.elastic_env = bool(self.cfg.runner.get("enable_elastic_env", False))
         self._request_writes = deque()
         layout_size = (
-            train_env_cfg.total_num_envs if self.elastic_env else self._world_size
+            self._component_placement.get_world_size("env")
+            if self.elastic_env
+            else self._world_size
         )
         eval_env_cfg = self.cfg.env.get("eval", None)
         self.enable_train = not self.only_eval and train_env_cfg is not None
@@ -1185,7 +1189,14 @@ class EnvWorker(Worker):
         if len(self._request_writes) >= 8:
             self._request_writes.popleft().wait()
         self._request_writes.append(
-            channel.put(request, key=self._rollout_rank, async_op=True)
+            self.send_to(
+                group_name=self.cfg.rollout.group_name,
+                channel=channel,
+                data=request,
+                route_plan=self._request_plan,
+                split_fn=self._policy_input_split_fn,
+                async_op=True,
+            )
         )
 
     async def _drain_requests(self) -> None:
@@ -1213,13 +1224,9 @@ class EnvWorker(Worker):
                 # Clear policy history on first inference, including auto-reset envs.
                 policy_input.dones = torch.ones_like(policy_input.dones)
                 self._reset_policy = False
-            # Keep the native compression and request_sizes contract, without
-            # redistributing a disconnected peer's rows onto this producer.
-            split = self._policy_input_split_fn or PolicyInput.split
-            (request,) = split(policy_input, [self.train_num_envs_per_stage])
             if not supplies_actions and not policy_input.is_last:
-                self._expected_action = request.request_key
-            self._submit_request(rollout_channel, request)
+                self._expected_action = policy_input.request_key
+            self._submit_request(rollout_channel, policy_input)
             return
         if self._session_proxy is None:
             route_key = (
@@ -1511,6 +1518,22 @@ class EnvWorker(Worker):
             return ActionPayload.merge(batches)
         return merge_batches(batches)
 
+    def _merge_elastic_actions(self, replies: list) -> Any:
+        # Equal-sized shards may belong to different ranges of the same chunk.
+        offset = 0
+        actions = []
+        for (source, shard), entry in zip(
+            replies, self._reply_plan.entries, strict=True
+        ):
+            expected = TrajectorySource(self._expected_action, entry.batch_size, offset)
+            if source != expected:
+                raise RuntimeError(
+                    f"Expected action for {expected}, received {source}."
+                )
+            actions.append(shard)
+            offset += entry.batch_size
+        return self._merge_action_batches(actions)
+
     async def _recv_actions(
         self,
         input_channel: Channel,
@@ -1526,14 +1549,16 @@ class EnvWorker(Worker):
             actions = supplied
         elif self._producer is not None and mode == "train":
             await self._drain_requests()
-            reply = await input_channel.get(
-                key=self._producer, async_op=True
+            actions = await self.recv_from(
+                group_name=self.cfg.rollout.group_name,
+                channel=input_channel,
+                route_plan=self._reply_plan,
+                merge_fn=self._merge_elastic_actions,
+                infer_batch_size_fn=lambda reply: self._infer_action_batch_size(
+                    reply[1]
+                ),
+                async_op=True,
             ).async_wait()
-            if reply is None or reply[0] != self._expected_action:
-                raise RuntimeError(
-                    f"Expected action for {self._expected_action}, received a stale reply."
-                )
-            actions = reply[1]
         elif self._session_proxy is None:
             if mode == "eval":
                 tag = "eval_rollout_results"

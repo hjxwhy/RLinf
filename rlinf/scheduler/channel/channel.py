@@ -1077,6 +1077,7 @@ class Channel:
 
         target_rank = self._get_channel_rank_by_key(key)
         target_actor = self._get_channel_actor(target_rank)
+        caller = self._current_worker
         async_channel_work = AsyncChannelWork(
             channel_name=self._channel_name,
             channel_key=key,
@@ -1085,6 +1086,8 @@ class Channel:
             channel_actor_getter=self._channel_actor_getter(target_rank),
             key=key,
             cancel_pending_gets=cancel_pending_gets,
+            src_addr=caller.worker_address if caller else None,
+            src_generation=caller.generation if caller else None,
         )
         if async_op:
             return async_channel_work

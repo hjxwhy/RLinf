@@ -52,6 +52,12 @@ def validate_online(cfg: DictConfig) -> None:
         raise ValueError(
             "G1 collection requires dashboard preview, manual labels and one synchronous action chunk per elastic step."
         )
+    if cfg.runner.get("enable_elastic_rollout", False) and (
+        "ft" in cfg or cfg.rollout.model.get("expo2_ft_follow", False)
+    ):
+        raise ValueError(
+            "Rollout recovery requires fixed weights without online updates."
+        )
     if "ft" not in cfg:
         return
     if cfg.rollout.model.model_type != "starvla_qwen_mmdit":
@@ -66,16 +72,20 @@ def validate_online(cfg: DictConfig) -> None:
 
 @hydra.main(version_base="1.3", config_path=None)
 def main(cfg: DictConfig) -> None:
-    """Launch one Actor and one Rollout for the selected robot workers."""
+    """Launch the collection actor and inference workers for the selected robots."""
     validate_online(cfg)
     cluster = Cluster(cluster_cfg=cfg.cluster)
     validate_embodied_cfg(cfg)
     placement = EmbodiedComponentPlacement(cfg, cluster)
+    if placement.get_world_size("actor") != 1:
+        raise ValueError("Collection requires one actor.")
     if (
-        placement.get_world_size("rollout") != 1
-        or placement.get_world_size("actor") != 1
+        not cfg.runner.get("enable_elastic_rollout", False)
+        and placement.get_world_size("rollout") != 1
     ):
-        raise ValueError("Collection requires one shared rollout and one actor.")
+        raise ValueError(
+            "Multiple rollout replicas require runner.enable_elastic_rollout."
+        )
     if "ft" in cfg:
         from rlinf.workers.actor.expo2_actor_worker import Expo2ActorWorker
         from rlinf.workers.rollout.hf.expo2_rollout_worker import Expo2RolloutWorker
@@ -94,6 +104,7 @@ def main(cfg: DictConfig) -> None:
         cluster,
         name=cfg.rollout.group_name,
         placement_strategy=placement.get_strategy("rollout"),
+        **rollout_cls.recovery_options(cfg),
     )
     env = AsyncEnvWorker.create_group(cfg).launch(
         cluster,

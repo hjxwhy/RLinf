@@ -51,7 +51,7 @@ from ..cluster import (
 )
 from ..hardware import AcceleratorType, AcceleratorUtil, HardwareInfo
 from ..manager import WorkerAddress
-from .routing import split_channel_message
+from .routing import RoutePlan, split_channel_message
 
 if TYPE_CHECKING:
     from ..connection import (
@@ -1472,6 +1472,7 @@ class Worker(metaclass=WorkerMeta):
         decoupled_mode: bool = False,
         send_queue_size: int = 0,
         peer_ranks: Optional[Collection[int]] = None,
+        route_plan: RoutePlan | None = None,
     ):
         """Send a payload to another worker group according to a routing plan.
 
@@ -1523,6 +1524,9 @@ class Worker(metaclass=WorkerMeta):
             peer_ranks: Optional destination ranks to send to, a subset of the
                 planned destinations. ``data`` then holds only their shards, in
                 planned order. Not supported with ``decoupled_mode``.
+            route_plan: Precomputed Channel routes for this rank. Replaces route
+                selection and membership lookup. Cannot be combined with other
+                routing arguments.
 
         Returns:
             ``AsyncRouteWork`` if ``async_op`` is True; otherwise ``None``.
@@ -1550,16 +1554,35 @@ class Worker(metaclass=WorkerMeta):
         if not enable_p2p and channel is None:
             raise ValueError("send_to requires ``channel`` when enable_p2p is False.")
 
-        (
-            effective_src_active_ranks,
-            effective_dst_active_ranks,
-            effective_src_world_size,
-            effective_dst_world_size,
-        ) = self._resolve_routing_groups(group_name)
-        if batch_size is None:
-            batch_size = infer_batch_size(data) * effective_src_world_size
+        if route_plan is None:
+            (
+                effective_src_active_ranks,
+                effective_dst_active_ranks,
+                effective_src_world_size,
+                effective_dst_world_size,
+            ) = self._resolve_routing_groups(group_name)
+            if batch_size is None:
+                batch_size = infer_batch_size(data) * effective_src_world_size
 
-        if not decoupled_mode:
+        if route_plan is not None:
+            if (
+                route_plan.src_group_name != self.worker_address.root_group_name
+                or route_plan.src_rank != self._rank
+                or route_plan.dst_group_name != group_name
+                or enable_p2p
+                or decoupled_mode
+                or peer_ranks is not None
+                or tag is not None
+                or route_key is not None
+                or batch_size is not None
+                or mode is not None
+                or send_queue_size
+            ):
+                raise ValueError(
+                    "send_to requires a matching Channel plan without other routing arguments."
+                )
+            plan = route_plan
+        elif not decoupled_mode:
             plan = build_send_plan(
                 src_group_name=self.worker_address.root_group_name,
                 dst_group_name=group_name,
@@ -1678,6 +1701,7 @@ class Worker(metaclass=WorkerMeta):
         decoupled_mode: bool = False,
         recv_queue_size: int = 0,
         peer_ranks: Optional[Collection[int]] = None,
+        route_plan: RoutePlan | None = None,
     ):
         """Receive routed payload shards from another worker group.
 
@@ -1722,6 +1746,9 @@ class Worker(metaclass=WorkerMeta):
             peer_ranks: Optional source ranks to receive from, a subset of the
                 planned sources. Shards arrive in planned order. Not supported with
                 ``decoupled_mode``.
+            route_plan: Precomputed Channel routes for this rank. Replaces route
+                selection and membership lookup. Cannot be combined with other
+                routing arguments.
 
         Returns:
             If ``async_op`` is True, an ``AsyncRouteWork``. Otherwise, returns ``None``
@@ -1751,14 +1778,32 @@ class Worker(metaclass=WorkerMeta):
         if not enable_p2p and channel is None:
             raise ValueError("recv_from requires ``channel`` when enable_p2p is False.")
 
-        (
-            effective_dst_active_ranks,
-            effective_src_active_ranks,
-            effective_dst_world_size,
-            effective_src_world_size,
-        ) = self._resolve_routing_groups(group_name)
+        if route_plan is None:
+            (
+                effective_dst_active_ranks,
+                effective_src_active_ranks,
+                effective_dst_world_size,
+                effective_src_world_size,
+            ) = self._resolve_routing_groups(group_name)
 
-        if not decoupled_mode:
+        if route_plan is not None:
+            if (
+                route_plan.dst_group_name != self.worker_address.root_group_name
+                or route_plan.dst_rank != self._rank
+                or route_plan.src_group_name != group_name
+                or enable_p2p
+                or decoupled_mode
+                or peer_ranks is not None
+                or tag is not None
+                or route_key is not None
+                or batch_size is not None
+                or recv_queue_size
+            ):
+                raise ValueError(
+                    "recv_from requires a matching Channel plan without other routing arguments."
+                )
+            plan = route_plan
+        elif not decoupled_mode:
             plan = build_recv_plan(
                 src_group_name=group_name,
                 dst_group_name=self.worker_address.root_group_name,

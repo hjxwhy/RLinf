@@ -79,6 +79,11 @@ class EmbodiedRunner:
         session_router=None,
     ):
         self.cfg = cfg
+        if cfg.runner.get("enable_elastic_rollout", False):
+            raise ValueError(
+                "Rollout recovery currently requires fixed weights in CollectionRunner."
+            )
+
         if (
             cfg.runner.get("enable_elastic_env", False)
             and not self.supports_elastic_env

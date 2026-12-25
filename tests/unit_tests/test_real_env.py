@@ -9202,6 +9202,14 @@ def test_g1_two_machine_launchers(tmp_path, monkeypatch):
     ):
         with pytest.raises(subprocess.CalledProcessError):
             launch("gpu.sh", "--online-expo2-ft", *invalid)
+    recover = "+runner.enable_elastic_rollout=true"
+    validate_online(evaluation("--collect", "--robots", "2", "--", recover))
+    with pytest.raises(ValueError, match="fixed weights"):
+        validate_online(evaluation(*online_args, recover))
+    with pytest.raises(ValueError, match="fixed weights"):
+        validate_online(
+            evaluation("--collect", "--follow-expo2-ft", str(checkpoint), "--", recover)
+        )
     collection = evaluation("--collect", "--robots", "2")
     assert collection.rollout.model.backbone_backend == "vllm"
     validate_online(collection)

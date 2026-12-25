@@ -582,12 +582,30 @@ def test_single_node_elastic_scaling_and_fault_recovery_e2e() -> None:
 
 
 @pytest.mark.parametrize(
-    ("env_count", "rollout_count"),
-    [(2, 1), (2, 2), (3, 1), (3, 3)],
-    ids=["shared", "dedicated", "multi_shared", "multi_dedicated"],
+    ("env_count", "rollout_count", "batch", "recover_rollout"),
+    [
+        (2, 1, 1, False),
+        (2, 2, 1, False),
+        (3, 1, 1, False),
+        (3, 3, 1, False),
+        (2, 3, 6, False),
+        (3, 4, 8, False),
+        (3, 4, 8, True),
+        (3, 3, 1, True),
+    ],
+    ids=[
+        "shared",
+        "dedicated",
+        "multi_shared",
+        "multi_dedicated",
+        "split",
+        "multi_split",
+        "rollout_recovery",
+        "robot_rollout_recovery",
+    ],
 )
 def test_multi_node_elastic_interact_and_training(
-    monkeypatch, env_count, rollout_count
+    monkeypatch, env_count, rollout_count, batch, recover_rollout
 ) -> None:
     """Keep training on one survivor while peers lose nodes and devices together."""
     from unittest.mock import patch
@@ -609,10 +627,12 @@ def test_multi_node_elastic_interact_and_training(
     )
 
     class Device(VectorEnv):
-        num_envs = 1
+        num_envs = batch
 
         def __init__(self, rank, generation):
-            self.state = torch.tensor([[rank, generation, 0]], dtype=torch.float)
+            self.state = torch.tensor(
+                [[rank, generation, 0, row] for row in range(batch)], dtype=torch.float
+            )
             self.failure = None
 
         def reset(self, **kwargs):
@@ -623,11 +643,11 @@ def test_multi_node_elastic_interact_and_training(
                 raise self.failure
             time.sleep(0.01)
             torch.testing.assert_close(
-                torch.as_tensor(actions).reshape(1, 3), self.state
+                torch.as_tensor(actions).reshape(batch, 4), self.state
             )
-            self.state[0, 2] += 1
-            done = torch.zeros(1, 1, dtype=torch.bool)
-            return [self.reset()[0]], torch.ones(1, 1), done, done, [{}]
+            self.state[:, 2] += 1
+            done = torch.zeros(batch, 1, dtype=torch.bool)
+            return [self.reset()[0]], torch.ones(batch, 1), done, done, [{}]
 
         def update_reset_state_ids(self):
             pass
@@ -651,12 +671,33 @@ def test_multi_node_elastic_interact_and_training(
 
         def _submit_request(self, channel, request):
             # Leave one pending action get on the old generation at node loss.
-            if self._rank == 1 and not request.is_last:
+            if not recover_rollout and self._rank == 1 and not request.is_last:
                 drop = Path(root) / "lose-request"
                 if drop.exists():
+                    if batch > 1:
+                        # Deliver a real first shard and leave the rest unsent.
+                        entries = self._request_plan.entries
+                        assert len(entries) > 1
+                        first = request.split([entry.batch_size for entry in entries])[
+                            0
+                        ]
+                        channel.put(first, key=entries[0].key)
                     drop.unlink()
                     return
             super()._submit_request(channel, request)
+
+        def _dispatch(self, pending, missing):
+            # The survivor sends just the first fragment, then loses its
+            # second inference replica. A retry must not resubmit the first.
+            drop = Path(root) / "lose-request"
+            if self._rank == 0 and drop.exists() and not pending.targets:
+                if batch > 1:
+                    assert len(missing) == 2
+                    super()._dispatch(pending, missing[:1])
+                    pending.write.wait()
+                drop.unlink()
+                return
+            super()._dispatch(pending, missing)
 
         def _is_ready(self):
             # Hold one replacement until its peer is training, then fail this attempt.
@@ -678,7 +719,7 @@ def test_multi_node_elastic_interact_and_training(
                     with EnvClient(url, timeout_s=2).sync():
                         raise AssertionError("Connected to a non-listening socket")
             self.device_env = Device(self._rank, self.generation)
-            root = EnvClient.launch(lambda: self.device_env, num_envs=1).sync()
+            root = EnvClient.launch(lambda: self.device_env, num_envs=batch).sync()
             self._root_env_clients.append(root)
             root.connect()
             return [root.slot(0)]
@@ -706,7 +747,37 @@ def test_multi_node_elastic_interact_and_training(
             ):
                 super().__init__(cfg)
 
+        def init_worker(self):
+            self.loaded = self.generation
+            (Path(root) / f"replica-{self._rank}").write_text(str(self.loaded))
+            _wait_until(lambda: not freeze.exists(), 60, "release model initialization")
+            return "fixed-policy"
+
+        async def _serve_elastic(self, requests, replies, actor):
+            count = await super()._serve_elastic(requests, replies, actor)
+            if recover_rollout and count:
+                crash = Path(root) / f"after-{self._rank}"
+                if crash.exists():
+                    crash.unlink()
+                    os._exit(38)
+            return count
+
         def _predict_rollout_actions(self, policy_input, **kwargs):
+            if recover_rollout:
+                assert self.loaded == self.generation
+                if self._rank == 0:
+                    stall = Path(root) / "stall"
+                    if stall.exists():
+                        stall.with_suffix(".busy").touch()
+                        _wait_until(
+                            lambda: not stall.exists(), 45, "release stalled inference"
+                        )
+                    elif stall.with_suffix(".busy").exists():
+                        stall.with_suffix(".resumed").touch()
+                crash = Path(root) / f"crash-{self._rank}"
+                if crash.exists():
+                    crash.unlink()
+                    os._exit(37)
             actions = policy_input.obs["states"].unsqueeze(1)
             first = actions[:, 0, 2] == 0
             assert policy_input.dones[first].all()
@@ -723,10 +794,16 @@ def test_multi_node_elastic_interact_and_training(
         async def train(self, channel):
             while not self.stopping:
                 trajectory = await channel.get(async_op=True).async_wait()
-                rows = trajectory.actions.reshape(2, 3)
-                rank, generation, tick = map(int, rows[0])
-                assert rows[1].tolist() == [rank, generation, tick + 1]
-                assert generation >= self.steps.get(rank, (-1, -1))[0]
+                rows = trajectory.actions.reshape(2, batch, 4)
+                rank, generation, tick = map(int, rows[0, 0, :3])
+                assert rows.tolist() == [
+                    [[rank, generation, tick + step, row] for row in range(batch)]
+                    for step in range(2)
+                ]
+                old_gen, old_tick = self.steps.get(rank, (-1, -1))
+                assert generation >= old_gen
+                if recover_rollout and generation == old_gen:
+                    assert tick == old_tick + 2, (rank, generation, tick, old_tick)
                 self.optimizer.zero_grad()
                 (-self.weight * trajectory.rewards.mean()).backward()
                 self.optimizer.step()
@@ -738,6 +815,9 @@ def test_multi_node_elastic_interact_and_training(
         def stop(self):
             self.stopping = True
 
+    rollout_placement = "0" if rollout_count == 1 else f"0:0-{rollout_count - 1}"
+    if recover_rollout:
+        rollout_placement = "0-2" if batch == 1 else "0:0,1:1,2:2-3"
     cfg = OmegaConf.create(
         {
             "cluster": {
@@ -746,18 +826,19 @@ def test_multi_node_elastic_interact_and_training(
                     "actor": {"node_group": "node", "placement": "0"},
                     "rollout": {
                         "node_group": "node",
-                        "placement": "0"
-                        if rollout_count == 1
-                        else f"0:0-{rollout_count - 1}",
+                        "placement": rollout_placement,
                     },
                     "env": {"node_group": "node", "placement": f"0-{env_count - 1}"},
                 },
             },
-            "runner": {"enable_elastic_env": True},
+            "runner": {
+                "enable_elastic_env": True,
+                "enable_elastic_rollout": recover_rollout,
+            },
             "env": {
                 "train": {
-                    "env_type": "real",
-                    "total_num_envs": env_count,
+                    "env_type": "real" if batch == 1 else "robotwin",
+                    "total_num_envs": env_count * batch,
                     "rollout_epoch": 1,
                     "max_steps_per_rollout_epoch": 2,
                     "max_episode_steps": 2,
@@ -767,9 +848,10 @@ def test_multi_node_elastic_interact_and_training(
                 }
             },
             "actor": {
-                "model": {"model_type": "mlp", "action_dim": 3, "num_action_chunks": 1}
+                "model": {"model_type": "mlp", "action_dim": 4, "num_action_chunks": 1}
             },
             "rollout": {
+                "group_name": "RolloutGroup",
                 "pipeline_stage_num": 1,
                 "collect_prev_infos": False,
                 "collect_final_values": False,
@@ -791,6 +873,7 @@ def test_multi_node_elastic_interact_and_training(
         invalid_config = Path(root) / "invalid-config"
         fail_init = Path(root) / "fail-init"
         fail_update = Path(root) / "fail-update"
+        freeze = Path(root) / "hold-initialization"
         trace = os.path.join(root, "scheduler_trace.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace)
         try:
@@ -841,6 +924,7 @@ def test_multi_node_elastic_interact_and_training(
                 placement.get_strategy("rollout"),
                 name="RolloutGroup",
                 failover=False,
+                **Rollout.recovery_options(cfg),
             )
             env = Envs.create_group(cfg).launch(
                 cluster,
@@ -854,6 +938,7 @@ def test_multi_node_elastic_interact_and_training(
             )
             data = Channel.create(
                 "Actor",
+                node_rank=0,
                 collector=select_trajectory_collector(cfg),
                 dispatcher=select_trajectory_dispatcher(cfg),
                 cfg=cfg,
@@ -862,9 +947,13 @@ def test_multi_node_elastic_interact_and_training(
             )
             handles = [
                 env.on_error(ErrorPolicy.RECOVER_OR_PRUNE).interact(
-                    replies, requests, None, metrics
+                    data if recover_rollout else replies, requests, None, metrics
                 ),
-                rollout.generate(requests, replies, data, metrics),
+                (
+                    rollout.on_error(ErrorPolicy.RECOVER_OR_PRUNE)
+                    if recover_rollout
+                    else rollout
+                ).generate(requests, replies, data, metrics),
                 actor.train(data),
             ]
 
@@ -894,7 +983,7 @@ def test_multi_node_elastic_interact_and_training(
                 ("RolloutGroup", rollout_count),
             ):
                 for rank in range(count):
-                    for name in ("Rollout", "Env"):
+                    for name in ("Rollout", "Actor" if recover_rollout else "Env"):
                         peers_on_link = [
                             WorkerAddress(group, rank),
                             WorkerAddress(name, 0),
@@ -903,6 +992,83 @@ def test_multi_node_elastic_interact_and_training(
                             ClusterRendezvous.default_name(sorted(peers_on_link))
                             in links
                         )
+            if recover_rollout:
+                # A live process can stop responding without a Ray death event.
+                stall = Path(root) / "stall"
+                stall.touch()
+                try:
+                    _wait_until(
+                        stall.with_suffix(".busy").exists, 15, "stalled rollout"
+                    )
+                    tick = progress()[0][0][1]
+                    _wait_until(
+                        lambda: progress()[0][0][1] > tick + 6, 25, "alternate rollout"
+                    )
+                    assert requests.qsize(key=0) == 0
+                finally:
+                    stall.unlink()
+                _wait_until(
+                    stall.with_suffix(".resumed").exists,
+                    15,
+                    "late reply restores rollout",
+                )
+                # Kill two replicas with in-flight work, then after the result
+                # has been accepted. Neither case may lose or duplicate a tick.
+                for phase in ("crash", "after"):
+                    replicas = [Path(root) / f"replica-{r}" for r in (1, 2)]
+                    previous = [int(path.read_text()) for path in replicas]
+                    before, _ = progress()
+                    for rank in (1, 2):
+                        (Path(root) / f"{phase}-{rank}").touch()
+                    _wait_until(
+                        lambda: all(
+                            int(p.read_text() or 0) > gen
+                            for p, gen in zip(replicas, previous)
+                        ),
+                        50,
+                        "two failed rollout processes reinitialized",
+                    )
+                    _wait_until(
+                        lambda: all(
+                            progress()[0][r][1] > before[r][1] + 4
+                            for r in range(env_count)
+                        ),
+                        30,
+                        "all envs progress after inference crashes",
+                    )
+                # Force a period with no replica ready. In-flight requests
+                # must resume without restarting any of the source processes.
+                freeze.touch()
+                before, _ = progress()
+                workers = list(rollout.worker_info_list)
+                assert len(workers) == rollout_count
+                loaded = [Path(root) / f"replica-{w.rank}" for w in workers]
+                generations = [int(path.read_text()) for path in loaded]
+                try:
+                    for info in workers:
+                        ray.kill(info.worker, no_restart=True)
+                    _wait_until(
+                        lambda: all(
+                            int(path.read_text() or 0) > gen
+                            for path, gen in zip(loaded, generations)
+                        ),
+                        45,
+                        "all replacement rollouts loading",
+                    )
+                    paused, _ = progress()
+                    time.sleep(1.5)
+                    assert progress()[0] == paused
+                finally:
+                    freeze.unlink()
+                _wait_until(
+                    lambda: all(
+                        progress()[0][r][1] > paused[r][1] + 4 for r in range(env_count)
+                    ),
+                    30,
+                    "resume outstanding requests after total outage",
+                )
+                resumed, _ = progress()
+                assert all(resumed[r][0] == before[r][0] for r in range(env_count))
             for cycle in peers:
                 drop = Path(root) / "lose-request"
                 drop.touch()
@@ -997,8 +1163,9 @@ def test_multi_node_elastic_interact_and_training(
             actor.stop().wait()
             handles[2].wait()
             env.shutdown()
-            rollout.stop().wait()
-            handles[1].wait()
+            if not recover_rollout:
+                rollout.stop().wait()
+                handles[1].wait()
             rollout.shutdown()
             actor.shutdown()
             for channel in (data, metrics, requests, replies):

@@ -16,13 +16,27 @@ import asyncio
 from typing import Optional
 
 from omegaconf.omegaconf import DictConfig
+from ray.exceptions import RayActorError
 
+from rlinf.data.schema.elastic_rollout import RequestShard, RolloutReady, RolloutResult
 from rlinf.data.schema.embodied_types import EndOfStream, EnvProducer, PolicyInput
 from rlinf.scheduler import Channel, ComponentPlacement, Worker
+from rlinf.scheduler.worker.routing import CommMapper
 from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 
 
 class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker):
+    @staticmethod
+    def recovery_options(cfg: DictConfig) -> dict:
+        """Restart fixed-weight replicas independently on actor or node loss."""
+        if not cfg.runner.get("enable_elastic_rollout", False):
+            return {}
+        return {
+            "max_restarts": -1,
+            "max_func_retries": -1,
+            "retry_exceptions": (RayActorError, ConnectionError, TimeoutError),
+        }
+
     def __init__(self, cfg: DictConfig, placement: Optional[ComponentPlacement] = None):
         super().__init__(cfg, placement)
         self._generate_task: asyncio.Task = None
@@ -69,8 +83,31 @@ class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker):
         elastic = self.cfg.runner.get("enable_elastic_env", False)
         if elastic:
             self._elastic_writes = []
+            if self.cfg.runner.get("enable_elastic_rollout", False):
+                # Only generate is replayed. Load the same fixed checkpoint on
+                # every incarnation before advertising this inbox.
+                fingerprint = self.init_worker()
+                self._shard_results = {}
+                self._replica = RolloutReady(self._rank, self.generation, fingerprint)
+                # A blocked get from the previous incarnation must not steal
+                # the replacement's first request. No new work targets us yet.
+                await input_channel.remove_key(
+                    self._rank, async_op=True, cancel_pending_gets=True
+                ).async_wait()
+                await actor_channel.put(self._replica, async_op=True).async_wait()
             self._producers: dict[int, EnvProducer] = {}
             self._next_step: dict[int, int] = {}
+            # _fill_batch counts requests. One vectorized source can supply many rows.
+            env_count = self.placement.get_world_size("env")
+            rollout_count = self.placement.get_world_size("rollout")
+            self._row_limit = max(1, self.train_batch_size // rollout_count)
+            self._request_limit = self._row_limit
+            if self.train_batch_size > env_count:
+                self._request_limit = len(
+                    CommMapper.get_src_ranks(
+                        self.train_batch_size, env_count, rollout_count, self._rank
+                    )
+                )
         while True:
             if self._background_weight_sync_active:
                 await self._poll_background_weight_sync()
@@ -109,18 +146,25 @@ class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker):
             requests,
             self._rank,
             first,
-            self.per_node_train_batch_size,
+            self._request_limit,
             self.cfg.rollout.get("batch_window_ms", 3) / 1000,
         )
         batch: list[PolicyInput] = []
         ranks: set[int] = set()
         completed = 0
+        rows = 0
 
         async def flush() -> None:
+            nonlocal rows
             if batch:
                 self._serve_policy_inputs(batch, replies, actor, 0)
                 batch.clear()
                 ranks.clear()
+                rows = 0
+            if self._shard_results is not None:
+                for result in self._shard_results.values():
+                    self._elastic_writes.append(actor.put(result, async_op=True))
+                self._shard_results.clear()
             for work in self._elastic_writes:
                 await work.async_wait()
             self._elastic_writes.clear()
@@ -137,28 +181,46 @@ class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker):
                         continue
                     # Retire pending gets locally. A wake-up packet could reach the new worker.
                     await replies.remove_key(
-                        previous, async_op=True, cancel_pending_gets=True
+                        (previous, self._rank), async_op=True, cancel_pending_gets=True
                     ).async_wait()
                 self._producers[item.rank] = item
                 await replies.put(
                     self._next_step.get(item.rank, self.global_step),
-                    key=item,
+                    key=(item, self._rank),
                     async_op=True,
                 ).async_wait()
                 continue
 
-            key = item.request_key
-            rank = key.env_rank
-            if self._producers.get(rank) != key.producer:
-                continue
-            # Grouping by inference mode may reorder two chunks of one producer.
-            if rank in ranks or item.is_last:
-                await flush()
-            self._next_step[rank] = key.step_id + 1
+            if isinstance(item, RequestShard):
+                if item.target != self._replica:
+                    continue
+                result = RolloutResult.for_shard(item, self.version)
+                item = item.request
+                rank = result.source.key.env_rank
+                # Several logical slots can land on one survivor. Bound by
+                # rows and keep each producer unique within a forward batch.
+                if (
+                    rank in ranks
+                    or item.is_last
+                    or rows + result.source.size > self._row_limit
+                ):
+                    await flush()
+                self._shard_results[rank] = result
+                rows += result.source.size
+            else:
+                key = item.request_key
+                rank = key.env_rank
+                if self._producers.get(rank) != key.producer:
+                    continue
+                if rank in ranks or item.is_last:
+                    await flush()
+                self._next_step[rank] = key.step_id + 1
             request = self._decompress_policy_input(item)
             if item.is_last:
                 self._publish_final_inputs([request], [rank], actor)
-                completed += 1
+                if self._shard_results is not None:
+                    await flush()
+                completed += sum(request.request_sizes)
             else:
                 ranks.add(rank)
                 batch.append(request)
@@ -178,6 +240,18 @@ class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker):
             if self.finished_episodes + self.train_trajectories_per_step <= capacity:
                 break
             await asyncio.sleep(0.01)
+
+    async def _shutdown(self, unregister: bool = True) -> None:
+        """Stop the replayable receive loop before dismantling its P2P links."""
+        if self._shard_results is not None:
+            self.stop()
+            await asyncio.gather(self._generate_task, return_exceptions=True)
+            for task in self.decoupled_inflight_get_tasks.values():
+                task.cancel()
+            await asyncio.gather(
+                *self.decoupled_inflight_get_tasks.values(), return_exceptions=True
+            )
+        super()._shutdown(unregister=unregister)
 
     def stop(self):
         if self._generate_task is not None and not self._generate_task.done():

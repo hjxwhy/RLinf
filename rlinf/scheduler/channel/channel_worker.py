@@ -15,6 +15,7 @@
 import asyncio
 import gc
 import threading
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -368,6 +369,8 @@ class ChannelWorker(Worker):
 
         self._context = context or ChannelContext(name=self.worker_address.get_name())
         self._collector = resolve_collector(collector)
+        if self._collector.commit_on_collect and maxsize > 0:
+            raise ValueError("Atomic collector outputs require unbounded queues.")
         self._dispatcher = resolve_dispatcher(dispatcher)
         self._collector.setup(self._context)
         self._dispatcher.setup(self._context)
@@ -601,6 +604,13 @@ class ChannelWorker(Worker):
             observe(consumer)
         return self._consumer_queue(key, consumer)
 
+    def _output_queue(self, key: Any, item: Any) -> PeekQueue:
+        consumer = self._dispatcher.route(item, key) if self._deals else None
+        if consumer is not None:
+            return self._consumer_queue(key, consumer)
+        self.create_queue(key, self.maxsize())
+        return self._queue_map[key]
+
     async def _enqueue(
         self,
         key: Any,
@@ -615,12 +625,7 @@ class ChannelWorker(Worker):
         """Route one collected item to its queue, enforcing sender fencing before dispatch and across waits."""
         weighted_item = WeightedItem(weight=weight, item=item)
         if src_addr is None or src_generation is None or src_generation <= 0:
-            consumer = self._dispatcher.route(item, key) if self._deals else None
-            if consumer is None:
-                self.create_queue(key, self.maxsize())
-                queue = self._queue_map[key]
-            else:
-                queue = self._consumer_queue(key, consumer)
+            queue = self._output_queue(key, item)
             if nowait:
                 queue.put_nowait(weighted_item)
             else:
@@ -631,13 +636,7 @@ class ChannelWorker(Worker):
         # writes never mutate routing state.
         with self._generation_fence_lock:
             self._check_sender_fence_locked(src_addr, src_generation)
-            consumer = self._dispatcher.route(item, key) if self._deals else None
-
-        if consumer is None:
-            self.create_queue(key, self.maxsize())
-            queue = self._queue_map[key]
-        else:
-            queue = self._consumer_queue(key, consumer)
+            queue = self._output_queue(key, item)
 
         def _try_insert() -> bool:
             with self._generation_fence_lock:
@@ -827,6 +826,7 @@ class ChannelWorker(Worker):
         key: Any,
         src_addr: Optional[WorkerAddress],
         src_generation: Optional[int],
+        weight: int,
     ) -> list[tuple[Any, Any]]:
         """Validate sender generation before invoking the collector, serialized with fence updates."""
         self._validate_sender_generation(src_addr, src_generation)
@@ -835,6 +835,14 @@ class ChannelWorker(Worker):
         with self._generation_fence_lock:
             self._check_sender_fence_locked(src_addr, src_generation)
             collected = list(iter_collected(self._collector, item, key))
+            if self._collector.commit_on_collect:
+                # Complete the entire fan-out before a death notification can
+                # fence this sender. No queue can block or suspend this turn.
+                for out_key, payload in collected:
+                    self._output_queue(out_key, payload).put_nowait(
+                        WeightedItem(weight=weight, item=payload)
+                    )
+                collected = []
             if not collected:
                 emit_scheduler_trace(
                     "ch_put_accepted",
@@ -915,7 +923,7 @@ class ChannelWorker(Worker):
         # Re-check after recv in case a death notification fenced src_addr mid-transfer,
         # validate before mutating any stateful collector, and enforce the fence atomically
         # on queue insertion (including across capacity waits).
-        collected = self._collect_if_valid(item, key, src_addr, src_generation)
+        collected = self._collect_if_valid(item, key, src_addr, src_generation, weight)
         for idx, (out_key, out_item) in enumerate(collected):
             await self._enqueue(
                 out_key,
@@ -948,7 +956,7 @@ class ChannelWorker(Worker):
             src_generation (Optional[int]): Optional monotonic slot generation of ``src_addr``.
 
         """
-        collected = self._collect_if_valid(item, key, src_addr, src_generation)
+        collected = self._collect_if_valid(item, key, src_addr, src_generation, weight)
         for idx, (out_key, out_item) in enumerate(collected):
             await self._enqueue(
                 out_key,
@@ -1122,7 +1130,12 @@ class ChannelWorker(Worker):
                     _clear_queue(queue)
 
     def remove_key(
-        self, key: Any = DEFAULT_KEY, *, cancel_pending_gets: bool = False
+        self,
+        key: Any = DEFAULT_KEY,
+        *,
+        cancel_pending_gets: bool = False,
+        src_addr: WorkerAddress | None = None,
+        src_generation: int | None = None,
     ) -> int:
         """Drop every queued item for ``key`` and delete the key's queues.
 
@@ -1135,6 +1148,8 @@ class ChannelWorker(Worker):
             key (Any): The key whose items and queues are dropped.
             cancel_pending_gets (bool): Fail blocked gets with KeyError. Only
                 use this when all readers of the key have disconnected.
+            src_addr: Address of the caller retiring the key.
+            src_generation: Caller generation, when the caller is restartable.
 
         Returns:
             int: The number of items that were dropped, across the shared
@@ -1145,9 +1160,17 @@ class ChannelWorker(Worker):
             raise ValueError(
                 f"Expected a key other than the default queue, got {key!r}"
             )
-        dropped = self.qsize(key)
-        shared = self._queue_map.pop(key, None)
-        consumers = self._consumer_queues.pop(key, {})
+        # A delayed cleanup must never detach the replacement's inbox.
+        self._validate_sender_generation(src_addr, src_generation)
+        fenced = (
+            src_addr is not None and src_generation is not None and src_generation > 0
+        )
+        with self._generation_fence_lock if fenced else nullcontext():
+            if fenced:
+                self._check_sender_fence_locked(src_addr, src_generation)
+            dropped = self.qsize(key)
+            shared = self._queue_map.pop(key, None)
+            consumers = self._consumer_queues.pop(key, {})
         if cancel_pending_gets:
             if shared is not None:
                 shared.cancel_pending_gets(key)

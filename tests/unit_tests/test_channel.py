@@ -42,7 +42,11 @@ from rlinf.scheduler import (
     Worker,
 )
 from rlinf.scheduler.channel.channel import DEFAULT_KEY
-from rlinf.scheduler.channel.channel_worker import ChannelWorker, PeekQueue
+from rlinf.scheduler.channel.channel_worker import (
+    ChannelWorker,
+    PeekQueue,
+    StaleGenerationError,
+)
 from rlinf.scheduler.channel.hooks import (
     COLLECTOR_REGISTRY,
     DISPATCHER_REGISTRY,
@@ -1878,6 +1882,20 @@ def test_qsize_reports_the_total_and_a_single_consumer_share():
     assert share == 2
     assert empty is False
     assert missing_empty is True
+
+
+def test_delayed_remove_key_cannot_drop_new_generation_inbox():
+    worker = _stub_worker()
+    worker._group_name = "Rollout"
+    worker._rank = 0
+    worker._generation_fence_lock = threading.Lock()
+    addr = WorkerAddress("RolloutGroup", 1)
+    worker._min_valid_generation_by_sender = {addr: 3}
+    asyncio.run(worker._enqueue(1, "new", 1))
+    with pytest.raises(StaleGenerationError):
+        worker.remove_key(1, cancel_pending_gets=True, src_addr=addr, src_generation=2)
+    assert worker.qsize(1) == 1
+    assert worker.remove_key(1, src_addr=addr, src_generation=3) == 1
 
 
 def test_remove_key_clears_dealt_consumer_queues_too():

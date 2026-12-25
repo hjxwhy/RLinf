@@ -24,6 +24,6 @@ if [ $exit_code -ne 0 ]; then
     exit $exit_code
 fi
 
-for layout in shared dedicated multi_shared multi_dedicated; do
+for layout in shared dedicated multi_shared multi_dedicated split multi_split rollout_recovery robot_rollout_recovery; do
     "${PYTHON_BIN}" -m pytest -v -s "${TEST_FILE}::test_multi_node_elastic_interact_and_training[${layout}]" "$@" || exit $?
 done

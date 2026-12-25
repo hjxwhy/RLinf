@@ -87,6 +87,10 @@ class Collector:
     through unchanged, which is the channel's default behavior.
     """
 
+    # A stateful collector can take ownership under the sender fence when
+    # every output can be queued locally without a capacity wait.
+    commit_on_collect = False
+
     def setup(self, ctx: ChannelContext) -> None:
         """Prepare the collector. Called once before any item is collected.
 

@@ -2589,6 +2589,45 @@ def test_expo2_ft_flow_loss_defaults_match_starvla_noise_schedule():
     assert torch.isfinite(loss)
 
 
+def test_fixed_inference_fingerprint_covers_weights_stats_and_external_backbone(
+    tmp_path,
+):
+    from rlinf.models.embodiment.starvla.starvla_qwen_mmdit import QwenMMDiTPolicy
+
+    model = torch.nn.Linear(2, 3).bfloat16()
+    model.config = OmegaConf.create(
+        {
+            "framework": {
+                "action_model": {"action_horizon": 1, "action_dim": 54, "rtc": False}
+            }
+        }
+    )
+    model._uses_vllm = True
+    model.model_path = tmp_path / "model.safetensors"
+    model.model_path.write_bytes(b"first")
+    cfg = OmegaConf.create(
+        {
+            "num_action_chunks": 1,
+            "action_dim": 40,
+            "unnorm_key": "test",
+            "image_size": [8, 8],
+        }
+    )
+    stats = {key: {"offset": [0.0], "scale": [1.0]} for key in ("action", "state")}
+    policy = QwenMMDiTPolicy(model, cfg, {"test": stats})
+    fingerprint = policy.inference_fingerprint()
+    assert copy.deepcopy(policy).inference_fingerprint() == fingerprint
+    with torch.no_grad():
+        model.weight[0, 0] = 8
+    changed = policy.inference_fingerprint()
+    assert changed != fingerprint
+    policy.action_scale[0] = 2
+    normalized = policy.inference_fingerprint()
+    assert normalized != changed
+    model.model_path.write_bytes(b"other")
+    assert policy.inference_fingerprint() != normalized
+
+
 def test_expo2_ft_base_fingerprint_tracks_frozen_weights_and_stats(tmp_path):
     pytest.importorskip("diffusers")
     from types import SimpleNamespace

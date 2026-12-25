@@ -2299,7 +2299,7 @@ def _make(cfg=None, *, env_world_size=1, actor_world_size=1):
         num_action_chunks=cfg.actor.model.num_action_chunks,
         actor_world_size=actor_world_size,
     )
-    collector = TrajectoryCollector()
+    collector = select_trajectory_collector(cfg)()
     with patch.object(RolloutGeometry, "from_cfg", return_value=geometry):
         collector.setup(ChannelContext(name="Actor", cfg=cfg))
     return collector
@@ -2951,6 +2951,170 @@ def test_elastic_collector_retires_only_the_replaced_producer():
             collector, _env_part(key, initial_transition=EnvTransition())
         )
         assert trajectory.actions.item() == expected
+
+
+def test_rollout_commit_retries_only_missing_slots_and_fences_late_results():
+    from rlinf.data.schema.elastic_rollout import (
+        Probe,
+        Register,
+        ReplyQueue,
+        RolloutReady,
+        RolloutResult,
+    )
+
+    cfg = _config(
+        runner={"enable_elastic_env": True, "enable_elastic_rollout": True},
+        env={"train": {"total_num_envs": 2}},
+    )
+    collector = _make(cfg)
+    key = TrajectoryKey(0, 0, 0, 0, 0, 1)
+    control = ReplyQueue(key.producer, "Env:0")
+    a, b, replacement = (
+        RolloutReady(rank, gen, "fixed") for rank, gen in [(0, 1), (1, 1), (1, 2)]
+    )
+    _collect(collector, a, b, Register(control, {0: 1, 1: 1}))
+    with pytest.raises(ValueError, match="different fixed policy"):
+        _collect(collector, RolloutReady(1, 2, "different"))
+
+    def part(worker, slot, value):
+        return RolloutResult(
+            0,
+            slot,
+            worker,
+            0,
+            _source(key, offset=slot),
+            False,
+            False,
+            action=torch.tensor([[value]]),
+            policy=_policy(key, value, offset=slot),
+        )
+
+    # The first reply wins even if another attempt sampled a different action.
+    assert not _collect(
+        collector, part(a, 0, 1.0), part(b, 0, 9.0), replacement, part(b, 1, 8.0)
+    )
+    [(_, status)] = _collect(collector, Probe(control, 0, {0: {a}, 1: {replacement}}))
+    assert status.missing == (1,)
+    assert status.ready == (a,)
+    replies = _collect(collector, part(a, 1, 2.0))
+    assert [reply[2].item() for _, reply in replies] == [1.0, 2.0]
+    assert replies[0][1][3] == (a,)
+    assert not _collect(collector, part(replacement, 1, 7.0))
+    [(_, status)] = _collect(collector, Probe(control, 0))
+    assert not status.missing
+    assert status.ready == (a, replacement)
+
+    def final(slot):
+        source = _source(key, offset=slot)
+        return RolloutResult(
+            1,
+            slot,
+            replacement,
+            0,
+            source,
+            True,
+            False,
+            env=_env_part(key, offset=slot, initial_transition=EnvTransition()),
+        )
+
+    results = _collect(collector, final(1), final(0), final(0))
+    assert len(results) == 3
+    assert results[0][1].actions.flatten().tolist() == [1.0, 2.0]
+    assert all(reply[2] is None for _, reply in results[1:])
+
+    # Getting directed receipts must never add an env to the actor consumer pool.
+    dispatcher = select_trajectory_dispatcher(cfg)()
+    dispatcher.setup(
+        ChannelContext(name="Actor", cfg=cfg, consumers=("Actor:0", "Actor:1"))
+    )
+    dispatcher.observe("Env:0")
+    assert dispatcher.route(None, control) == "Env:0"
+    assert [dispatcher.route(None, DEFAULT_KEY) for _ in range(4)] == [
+        "Actor:0",
+        "Actor:1",
+    ] * 2
+
+
+def test_rollout_commit_external_actions_and_final_before_earlier_request():
+    from rlinf.data.schema.elastic_rollout import (
+        Register,
+        ReplyQueue,
+        RolloutResult,
+    )
+
+    cfg = _config(
+        runner={"enable_elastic_env": True, "enable_elastic_rollout": True},
+        algorithm={"dagger": {"online_lerobot": {"enabled": True}}},
+        env={"train": {"max_steps_per_rollout_epoch": 2}},
+    )
+    collector = _make(cfg)
+    for gen in (1, 2):
+        key = TrajectoryKey(0, 0, 0, 0, 0, gen)
+        source = _source(key)
+        _collect(collector, Register(ReplyQueue(key.producer, "Env:0"), {0: 1}))
+        data = _episode_data()
+        data["truncations"][:] = True
+        data["infos_list"] = [
+            {
+                "intervene_flag": torch.tensor([True]),
+                "intervene_action": torch.tensor([[float(gen)]]),
+            }
+        ]
+        outcome = _env_part(key, episode_data=data, initial_transition=EnvTransition())
+        final = RolloutResult.for_recording(
+            1, 0, PolicyInput(obs={}, env_parts=[outcome], is_last=True)
+        )
+        assert not _collect(collector, final)
+        action = RolloutResult.for_recording(
+            0,
+            0,
+            PolicyInput(
+                obs={},
+                env_parts=[None],
+                sources=[source],
+                external_actions=torch.ones(1, 1, 1),
+            ),
+        )
+        if gen == 1:
+            stale = action
+    assert not _collect(collector, stale)
+    results = _collect(collector, action, action, final)
+    assert len(results) == 4
+    assert [results[i][1][0] for i in (1, 3)] == [0, 1]
+    actor = TrajectoryCollector()
+    with patch.object(
+        RolloutGeometry, "from_cfg", return_value=collector.plan.geometry
+    ):
+        actor.setup(ChannelContext(name="Actor", cfg=cfg))
+    [(_, episodes)] = _collect(actor, *results[0][1], *results[2][1])
+    assert episodes[0][0]["actions"].item() == 2.0
+
+
+def test_elastic_collector_drops_partial_batch_on_rejoin():
+    cfg = _config(
+        runner={"enable_elastic_env": True}, env={"train": {"total_num_envs": 2}}
+    )
+    collector = _make(cfg)
+    old = TrajectoryKey(0, 0, 0, 0, 0, 1)
+    new = TrajectoryKey(0, 0, 0, 0, 0, 2)
+
+    def transition(key, offset):
+        return _env_part(key, offset=offset, initial_transition=EnvTransition())
+
+    # The replacement's tail arrives before its head. Neither the pending
+    # old head nor a late old tail can complete the new producer's chunk.
+    assert not _collect(
+        collector,
+        _policy(old, 1.0),
+        transition(old, 0),
+        _policy(new, 4.0, offset=1),
+        transition(new, 1),
+        _policy(old, 2.0, offset=1),
+        transition(old, 1),
+        transition(new, 0),
+    )
+    [(_, trajectory)] = _collect(collector, _policy(new, 3.0))
+    assert trajectory.actions.flatten().tolist() == [3.0, 4.0]
 
 
 def test_elastic_lerobot_discards_unfinished_episode_on_rejoin():
@@ -5285,6 +5449,7 @@ def test_async_env_worker_stop_cancels_pending_action_receive():
     async def run():
         worker = object.__new__(AsyncEnvWorker)
         worker.elastic_env = False
+        worker._recover_rollout = False
         worker._accelerator_type = AcceleratorType.NO_ACCEL
         worker._timer_metrics = {}
         worker._interact_task = None
@@ -7471,6 +7636,53 @@ def test_env_receives_actions_and_feedback_in_both_modes(
         )
     else:
         torch.testing.assert_close(result, actions)
+
+
+def test_elastic_env_validates_action_ranges_and_generation():
+    from collections import deque
+
+    key = TrajectoryKey(3, 0, 0, 0, 1, 2)
+    env = object.__new__(AsyncEnvWorker)
+    env.cfg = _config(rollout={"group_name": "RolloutGroup"})
+    env._rank = 0
+    env._worker_address = SimpleNamespace(root_group_name="EnvGroup")
+    env._component_placement = SimpleNamespace(
+        get_world_size={"env": 1, "rollout": 2}.__getitem__
+    )
+    env.train_num_envs_per_stage = env.train_batch_size = 4
+    env._producer = key.producer
+    env._recover_rollout = False
+    env._expected_action = key
+    env._supplied_actions = {}
+    env._request_writes = deque()
+    env._build_elastic_routes()
+    actions = torch.arange(4).reshape(4, 1, 1)
+    payload = ActionPayload(actions=actions, rollout_infos={"ids": actions[:, 0]})
+    head, tail = payload.split([2, 2])
+
+    def receive(tail_source, shard=tail):
+        # Inject wrong replies on the right queue, even when shapes match.
+        replies = {
+            (key.producer, 1): (tail_source, shard),
+            (key.producer, 0): (TrajectorySource(key, 2), head),
+        }
+
+        def get(*, key, async_op):
+            assert async_op
+            return SimpleNamespace(async_wait=AsyncMock(return_value=replies.pop(key)))
+
+        return asyncio.run(env._recv_actions(SimpleNamespace(get=get), stage_id=0))
+
+    good = TrajectorySource(key, 2, offset=2)
+    result = receive(good)
+    torch.testing.assert_close(result.actions, actions)
+    torch.testing.assert_close(result.rollout_infos["ids"], actions[:, 0])
+    with pytest.raises(RuntimeError, match="Expected action"):
+        receive(TrajectorySource(key, 2))
+    with pytest.raises(RuntimeError, match="Expected action"):
+        receive(TrajectorySource(TrajectoryKey(3, 0, 0, 0, 1, 1), 2, offset=2))
+    with pytest.raises(ValueError, match="Expected batch size"):
+        receive(good, actions[:1])
 
 
 def test_prefix_replay_rejects_recorded_row_without_current_observation():
@@ -9757,10 +9969,12 @@ def test_dynamic_rollout_result_multimodal_merge_split_and_batch(monkeypatch):
 
 
 @pytest.mark.placement
-def test_dagger_collection_actor_flushes_on_stream_end(tmp_path):
+@pytest.mark.parametrize("recover_rollout", [False, True])
+def test_dagger_collection_actor_flushes_on_stream_end(tmp_path, recover_rollout):
     """A reconnect drops unfinished frames and the final label survives shutdown."""
     pytest.importorskip("lerobot")
     from rlinf.data.datasets.dagger.lerobot_io import LeRobotEpisode
+    from rlinf.data.schema.elastic_rollout import RequestShard
     from rlinf.envs import EnvClient
     from rlinf.envs.env import VectorEnv
     from rlinf.runners.collection_runner import CollectionRunner
@@ -9855,6 +10069,13 @@ def test_dagger_collection_actor_flushes_on_stream_end(tmp_path):
 
         def init_worker(self):
             self.setup_sample_params()
+            return "fixed" if recover_rollout else None
+
+        async def _take_decoupled_shard(self, channel, key, timeout):
+            item = await super()._take_decoupled_shard(channel, key, timeout)
+            if isinstance(item, RequestShard):
+                assert item.request.requires_inference and not item.request.is_last
+            return item
 
         def _predict_rollout_actions(self, policy_input, **kwargs):
             actions = policy_input.obs["states"].unsqueeze(1)
@@ -9869,7 +10090,7 @@ def test_dagger_collection_actor_flushes_on_stream_end(tmp_path):
                 "env": {"node_group": "node", "placement": "0:0-1"},
             },
         },
-        runner={"enable_elastic_env": True},
+        runner={"enable_elastic_env": True, "enable_elastic_rollout": recover_rollout},
         env={
             "train": {
                 "env_type": "real",
@@ -9881,7 +10102,11 @@ def test_dagger_collection_actor_flushes_on_stream_end(tmp_path):
             "obs_compression": {"enable": True, "codec": "zstd_delta", "level": 1},
         },
         actor={"model": {"model_type": "mlp", "action_dim": 2}},
-        rollout={"collect_prev_infos": False, "collect_final_values": False},
+        rollout={
+            "group_name": "RolloutGroup",
+            "collect_prev_infos": False,
+            "collect_final_values": False,
+        },
         algorithm={
             "loss_type": "embodied_dagger",
             "dagger": {
@@ -9911,6 +10136,7 @@ def test_dagger_collection_actor_flushes_on_stream_end(tmp_path):
         name="RolloutGroup",
         placement_strategy=placement.get_strategy("rollout"),
         failover=False,
+        **Rollout.recovery_options(cfg),
     )
     env = Envs.create_group(cfg).launch(
         cluster,

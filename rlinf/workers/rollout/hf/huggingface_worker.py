@@ -17,7 +17,16 @@ import copy
 import gc
 import time
 from dataclasses import replace
-from typing import Any, Callable, Collection, Hashable, Iterable, Literal, Optional
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Collection,
+    Hashable,
+    Iterable,
+    Literal,
+    Optional,
+)
 
 import numpy as np
 import torch
@@ -66,6 +75,9 @@ from rlinf.workers.rollout.session_server.proxy import (
     EmbodiedInferResponse,
 )
 
+if TYPE_CHECKING:
+    from rlinf.data.schema.elastic_rollout import RolloutResult
+
 
 class MultiStepRolloutWorker(Worker):
     """Hugging Face rollout worker for multi-step embodied interaction.
@@ -79,6 +91,7 @@ class MultiStepRolloutWorker(Worker):
     _model_env_names: frozenset[str] = frozenset()
     _evaluate_task: asyncio.Task | None = None
     _elastic_writes: list | None = None
+    _shard_results: dict[int, "RolloutResult"] | None = None
 
     def __init__(self, cfg: DictConfig, placement: Optional[ComponentPlacement] = None):
         Worker.__init__(self)
@@ -307,6 +320,8 @@ class MultiStepRolloutWorker(Worker):
         self.setup_sample_params()
         if self.enable_offload:
             self.offload_model()
+        if self.cfg.runner.get("enable_elastic_rollout", False):
+            return self.hf_model.inference_fingerprint()
 
     def setup_sample_params(self):
         # sampling parameters for rollout
@@ -922,6 +937,16 @@ class MultiStepRolloutWorker(Worker):
         return result
 
     def _publish_part(self, channel: Channel, part: EnvPart | PolicyPart) -> None:
+        if self._shard_results is not None:
+            # A forward batch can span producers. Restore each request's
+            # boundaries before submitting its action and trajectory together.
+            for fragment in part.split() if len(part.sources) > 1 else [part]:
+                result = self._shard_results[fragment.sources[0].key.env_rank]
+                if isinstance(fragment, PolicyPart):
+                    result.policy = fragment
+                else:
+                    result.env = fragment
+            return
         work = channel.put(part, async_op=True)
         if self._elastic_writes is not None:
             self._elastic_writes.append(work)
@@ -1348,17 +1373,25 @@ class MultiStepRolloutWorker(Worker):
                     self.batch_router["policy"][index] for index in replied
                 ]
         if replied and self._elastic_writes is not None:
-            # Each independent producer contributes exactly one row. Keep the
-            # full action payload and echo the chunk identity, even in mixed batches.
+            # Echo the producer's range so the env can validate the full action batch.
             shards = (
-                split_batch_value(direct_actions, [1] * len(replied))
+                split_batch_value(
+                    direct_actions, [requests[i].sources[0].size for i in replied]
+                )
                 if single_reply_group
                 else [request_actions[i] for i in replied]
             )
             for index, shard in zip(replied, shards, strict=True):
-                key = requests[index].request_key
+                source = requests[index].sources[0]
+                if self._shard_results is not None:
+                    self._shard_results[source.key.env_rank].action = shard
+                    continue
                 self._elastic_writes.append(
-                    output_channel.put((key, shard), key=key.producer, async_op=True)
+                    output_channel.put(
+                        (source, shard),
+                        key=(source.key.producer, self._rank),
+                        async_op=True,
+                    )
                 )
         elif replied:
             if single_reply_group:

@@ -13,20 +13,42 @@
 # limitations under the License.
 
 import asyncio
+from copy import deepcopy
+from dataclasses import dataclass, replace
 from functools import partial
 from http import HTTPStatus
+from typing import Any
 
 from aiohttp import ClientConnectionError
 from omegaconf.omegaconf import DictConfig
 from ray.exceptions import RayActorError
 
-from rlinf.data.schema.embodied_types import EnvProducer
+from rlinf.data.schema.elastic_rollout import (
+    Probe,
+    Register,
+    ReplyQueue,
+    RequestShard,
+    RolloutReady,
+    RolloutResult,
+    Status,
+)
+from rlinf.data.schema.embodied_types import EnvProducer, PolicyInput
 from rlinf.envs.serving.client import EnvShardMismatchError
 from rlinf.scheduler import Channel, Worker
+from rlinf.scheduler.connection.async_work import AsyncRouteWork
 from rlinf.scheduler.connection.http import RPCError
 from rlinf.scheduler.transport.errors import TransportError
+from rlinf.scheduler.worker.routing import CommMapper, RouteEntry, RoutePlan
 from rlinf.scheduler.worker.worker_group import WorkerSetupError
 from rlinf.workers.env.env_worker import EnvWorker
+
+
+@dataclass
+class _PendingRequest:
+    sequence: int
+    inputs: dict[int, PolicyInput]
+    targets: dict[int, set[RolloutReady]]
+    write: Any = None
 
 
 class AsyncEnvWorker(EnvWorker):
@@ -44,6 +66,7 @@ class AsyncEnvWorker(EnvWorker):
     def __init__(self, cfg: DictConfig):
         super().__init__(cfg)
         self._interact_task: asyncio.Task = None
+        self._recover_rollout = cfg.runner.get("enable_elastic_rollout", False)
         assert not (self.train_enable_offload or self.eval_enable_offload), (
             "Offload not supported in AsyncEnvWorker"
         )
@@ -90,6 +113,224 @@ class AsyncEnvWorker(EnvWorker):
         except asyncio.CancelledError:
             pass
 
+    def _build_elastic_routes(self) -> None:
+        # Use the assigned slots even when a lower rank is temporarily missing.
+        env_count = self._component_placement.get_world_size("env")
+        rollout_count = self._component_placement.get_world_size("rollout")
+        env = self.worker_address.root_group_name
+        rollout = self.cfg.rollout.group_name
+        if self.train_num_envs_per_stage == 1:
+            # Individual devices need no divisibility between the two groups.
+            peers = [(self._rank % rollout_count, 1)]
+        else:
+            peers = CommMapper.get_dst_ranks(
+                self.train_batch_size, env_count, rollout_count, self._rank
+            )
+        self._request_plan = RoutePlan(
+            src_group_name=env,
+            dst_group_name=rollout,
+            src_rank=self._rank,
+            dst_rank=None,
+            src_world_size=env_count,
+            dst_world_size=rollout_count,
+            tag="policy",
+            route_key=None,
+            entries=[RouteEntry(rank, size, rank) for rank, size in peers],
+        )
+        self._reply_plan = RoutePlan(
+            src_group_name=rollout,
+            dst_group_name=env,
+            src_rank=None,
+            dst_rank=self._rank,
+            src_world_size=rollout_count,
+            dst_world_size=env_count,
+            tag="policy",
+            route_key=None,
+            entries=[
+                RouteEntry(rank, size, (self._producer, rank)) for rank, size in peers
+            ],
+        )
+
+    async def _control(self, packet: Register | Probe) -> Status:
+        # Control traffic uses a separate queue. Never cancel or duplicate an
+        # outstanding P2P action get when probing an overdue inference.
+        await asyncio.wait_for(
+            self._commits.put(packet, async_op=True).async_wait(), 30
+        )
+        return await asyncio.wait_for(
+            self._commits.get(key=self._control_key, async_op=True).async_wait(), 30
+        )
+
+    async def _register_stream(self, commits: Channel, requests: Channel) -> None:
+        self._commits = commits
+        self._requests = requests
+        self._sequence = 0
+        self._control_key = ReplyQueue(self._producer, self.worker_address.get_name())
+        sizes = {e.peer_rank: e.batch_size for e in self._request_plan.entries}
+        self._reply_plan = replace(
+            self._reply_plan,
+            entries=[
+                replace(e, key=replace(self._control_key, slot=e.peer_rank))
+                for e in self._reply_plan.entries
+            ],
+        )
+        status = await self._control(Register(self._control_key, sizes))
+        if status.retired:
+            for slot in (None, *sizes):
+                old = replace(self._control_key, producer=status.retired, slot=slot)
+                await commits.remove_key(
+                    old, async_op=True, cancel_pending_gets=True
+                ).async_wait()
+        self.set_global_step(status.next_step)
+        self._ready = status.ready
+
+    def _submit_request(self, channel: Channel, request: PolicyInput) -> None:
+        if not self._recover_rollout:
+            return super()._submit_request(channel, request)
+        # Devices may reuse their buffers before an external-action upload
+        # finishes. Split and compress once, retaining the exact retry inputs.
+        entries = self._request_plan.entries
+        record_only = self.enable_online_lerobot and (
+            request.is_last or not request.requires_inference
+        )
+        if record_only:
+            # The recording already has its images in episode_data.
+            request = replace(request, obs={})
+        if not request.requires_inference:
+            request = deepcopy(request)
+        shards = self._policy_input_split_fn(request, [e.batch_size for e in entries])
+        pending = _PendingRequest(
+            self._sequence,
+            {e.peer_rank: shard for e, shard in zip(entries, shards, strict=True)},
+            {},
+        )
+        self._sequence += 1
+        self._request_writes.append(pending)
+        if record_only:
+            # No model output is needed for a recorded hold or the closing frame.
+            pending.write = AsyncRouteWork(
+                [
+                    self._commits.put(
+                        RolloutResult.for_recording(pending.sequence, slot, shard),
+                        async_op=True,
+                    )
+                    for slot, shard in pending.inputs.items()
+                ],
+                lambda _: None,
+            )
+            return
+        self._dispatch(pending, tuple(pending.inputs))
+
+    def _dispatch(self, pending: _PendingRequest, missing: tuple[int, ...]) -> None:
+        if not self._ready:
+            return
+        plan = self._request_plan.with_peers(missing)
+        entries, packets = [], []
+        for entry in plan.entries:
+            slot = entry.peer_rank
+            # At most one copy per replica incarnation, even when every
+            # inference worker is slow or offline.
+            attempted = pending.targets.setdefault(slot, set())
+            choices = [p for p in self._ready if p not in attempted]
+            if not choices:
+                continue
+            target = next(
+                (p for p in choices if p.rank == slot),
+                choices[(self._rank + slot) % len(choices)],
+            )
+            attempted.add(target)
+            entries.append(replace(entry, key=target.rank))
+            packets.append(
+                RequestShard(pending.sequence, slot, target, pending.inputs[slot])
+            )
+        if not packets:
+            return
+        pending.write = self.send_to(
+            self.cfg.rollout.group_name,
+            self._requests,
+            data=packets,
+            route_plan=replace(plan, entries=entries),
+            split_fn=lambda data, sizes: data,
+            async_op=True,
+        )
+
+    async def _confirm_request(self) -> Any:
+        pending = self._request_writes[0]
+        received = self.recv_from(
+            self.cfg.rollout.group_name,
+            self._commits,
+            route_plan=self._reply_plan,
+            merge_fn=lambda parts: parts,
+            infer_batch_size_fn=lambda reply: reply[1].size,
+            async_op=True,
+        )
+        task = asyncio.create_task(received.async_wait())
+        timeout = 1.0 if self._ready else 0.1
+        try:
+            while True:
+                if pending.write is not None:
+                    await asyncio.wait_for(pending.write.async_wait(), 30)
+                    pending.write = None
+                done, _ = await asyncio.wait({task}, timeout=timeout)
+                timeout = min(timeout * 2, 1.0)
+                if done:
+                    break
+                status = await self._control(
+                    Probe(self._control_key, pending.sequence, pending.targets)
+                )
+                if not status.missing:
+                    # Committed replies belong to the original gets, including
+                    # replies already in transit when this probe was handled.
+                    await asyncio.wait_for(task, 30)
+                    break
+                self._ready = status.ready
+                self._dispatch(pending, status.missing)
+            replies = task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self._request_writes.popleft()
+        current = []
+        for entry, (seq, source, action, ready) in zip(
+            self._reply_plan.entries, replies, strict=True
+        ):
+            request = pending.inputs[entry.peer_rank]
+            expected = (
+                request.env_parts[0].sources[0]
+                if request.is_last
+                else request.sources[0]
+            )
+            if seq != pending.sequence or expected != source:
+                raise RuntimeError(
+                    f"Expected request {pending.sequence} {expected}, got {seq} {source}"
+                )
+            if ready is not None:
+                self._ready = ready
+            if action is not None:
+                if self._infer_action_batch_size(action) != source.size:
+                    raise ValueError(f"Wrong action batch for {source}")
+                current.append((source, action))
+        return self._merge_elastic_actions(current) if current else None
+
+    async def _drain_requests(self) -> None:
+        if not self._recover_rollout:
+            return await super()._drain_requests()
+        while self._request_writes:
+            await self._confirm_request()
+
+    async def _recv_actions(
+        self, input_channel: Channel, stage_id: int, *, mode: str = "train"
+    ) -> Any:
+        if self._recover_rollout and mode == "train":
+            if stage_id not in self._supplied_actions:
+                while len(self._request_writes) > 1:
+                    await self._confirm_request()
+                return await self._confirm_request()
+            if len(self._request_writes) >= 8:
+                await self._confirm_request()
+        return await super()._recv_actions(input_channel, stage_id, mode=mode)
+
     async def _interact(
         self,
         input_channel: Channel,
@@ -102,9 +343,7 @@ class AsyncEnvWorker(EnvWorker):
             # The scheduler replays interact, not the earlier init/global-step RPCs.
             self._producer = EnvProducer(self._rank, self.generation)
             self._reset_policy = True
-            self._rollout_rank = self._rank % self._component_placement.get_world_size(
-                "rollout"
-            )
+            self._build_elastic_routes()
             try:
                 super().init_worker()
             except EnvShardMismatchError as exc:
@@ -113,19 +352,30 @@ class AsyncEnvWorker(EnvWorker):
             if self.train_assignment.cfg.get("manual_labels", False):
                 (controls,) = self.env_list
                 controls.bind_session_probe(
-                    partial(rollout_channel.qsize, key=self._rollout_rank)
+                    partial(
+                        rollout_channel.qsize, key=self._request_plan.entries[0].key
+                    )
                 )
-            await rollout_channel.put(
-                self._producer, key=self._rollout_rank, async_op=True
-            ).async_wait()
-            step = await input_channel.get(
-                key=self._producer, async_op=True
-            ).async_wait()
-            if type(step) is not int:
-                raise RuntimeError(
-                    f"Expected a starting step for {self._producer}, got {step!r}"
-                )
-            self.set_global_step(step)
+            if self._recover_rollout:
+                await self._register_stream(input_channel, rollout_channel)
+            else:
+                # A failed producer may have sent only a prefix of the previous batch.
+                # Register every shard before resuming at the furthest observed step.
+                for entry in self._request_plan.entries:
+                    await rollout_channel.put(
+                        self._producer, key=entry.key, async_op=True
+                    ).async_wait()
+                steps = []
+                for entry in self._reply_plan.entries:
+                    step = await input_channel.get(
+                        key=entry.key, async_op=True
+                    ).async_wait()
+                    if type(step) is not int:
+                        raise RuntimeError(
+                            f"Expected a starting step for {self._producer}, got {step!r}"
+                        )
+                    steps.append(step)
+                self.set_global_step(max(steps))
         while True:
             if controls is not None:
                 while (source := controls.wait_for_operator()) is None:

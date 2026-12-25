@@ -23,8 +23,11 @@ from omegaconf import DictConfig, OmegaConf
 
 from rlinf.data.datasets.dagger import RollingLeRobotDataset
 from rlinf.data.datasets.dagger.lerobot_io import LeRobotEpisode
+from rlinf.data.schema.embodied_trajectory import TrajectoryCollector
 from rlinf.data.storage.lerobot import next_lerobot_shard_id
 from rlinf.scheduler import Channel, Worker
+from rlinf.scheduler.channel.channel import DEFAULT_KEY
+from rlinf.scheduler.channel.hooks import ChannelContext
 
 
 class OnlineLeRobotMixin:
@@ -170,10 +173,21 @@ class DataCollectorActorWorker(OnlineLeRobotMixin, Worker):
 
     async def recv_rollout_trajectories(self, input_channel: Channel) -> int | None:
         """Receive completed episodes until the producer drains or weights change."""
+        collector = None
+        if self.cfg.runner.get("enable_elastic_rollout", False):
+            collector = TrajectoryCollector()
+            collector.setup(ChannelContext(name="Actor", cfg=self.cfg))
         while True:
             episodes = await input_channel.get(async_op=True).async_wait()
             if episodes is None:
                 return None
+            if collector is not None:
+                episodes = [
+                    frames
+                    for part in episodes
+                    for _, shard in collector.collect(part, DEFAULT_KEY)
+                    for frames in shard
+                ]
             version = None
             for frames in episodes:
                 episode = self._append_lerobot_episode(frames)
