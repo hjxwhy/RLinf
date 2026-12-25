@@ -330,58 +330,15 @@ class LocalChannel:
         return queue.qsize() if queue is not None else 0
 
 
-class ChannelWorker(Worker):
-    """The actual worker that holds the channel."""
+class GenerationFenceMixin:
+    """Bind a worker's P2P operations to one incarnation of each restartable peer."""
 
-    MEM_CLEAN_THRESHOLD = 0.4
-    MEM_CLEAN_PERIOD_SECONDS = 5
-
-    def __init__(
-        self,
-        maxsize: int = 0,
-        collector: Any = None,
-        dispatcher: Any = None,
-        context: ChannelContext | None = None,
-        auto_recovery: bool = False,
-        node_rank_to_channel_rank: Optional[dict[int, int]] = None,
-    ):
-        """Initialize the ChannelWorker with a maximum size for the queue.
-
-        Args:
-            maxsize (int): The maximum size of the default channel queue. Defaults to 0 (unbounded).
-            collector (Any): Collector spec transforming items on the way in. See
-                :func:`~rlinf.scheduler.channel.hooks.resolve_collector`. Defaults to pass-through.
-            dispatcher (Any): Dispatcher spec choosing each item's consumer. See
-                :func:`~rlinf.scheduler.channel.hooks.resolve_dispatcher`. Defaults to one shared queue per key.
-            context (ChannelContext): Description of the channel handed to both hooks' ``setup``.
-            auto_recovery (bool): Whether the channel owner restarts crashed channel actors.
-            node_rank_to_channel_rank (Optional[dict[int, int]]): Mapping from cluster node rank
-                to channel replica rank for distributed locality routing.
-
-        """
-        super().__init__(auto_recovery=auto_recovery)
-        self._queue_map: dict[str, PeekQueue] = {}
-        self._queue_map[DEFAULT_KEY] = PeekQueue(maxsize=maxsize)
-        self._key_to_channel_rank: dict[Any, int] = {}
-        self._node_rank_to_channel_rank: dict[int, int] = dict(
-            node_rank_to_channel_rank or {}
-        )
-
-        self._context = context or ChannelContext(name=self.worker_address.get_name())
-        self._collector = resolve_collector(collector)
-        if self._collector.commit_on_collect and maxsize > 0:
-            raise ValueError("Atomic collector outputs require unbounded queues.")
-        self._dispatcher = resolve_dispatcher(dispatcher)
-        self._collector.setup(self._context)
-        self._dispatcher.setup(self._context)
-        # Private per-consumer queues, only used when the dispatcher deals.
-        self._deals = self._dispatcher.deals
-        self._consumer_queues: dict[str, dict[str, PeekQueue]] = {}
+    def __init__(self, *args, **kwargs):
+        """Track active transfers separately for each peer generation."""
+        super().__init__(*args, **kwargs)
         self._generation_fence_lock = threading.Lock()
         self._min_valid_generation_by_sender: dict[WorkerAddress, int] = {}
         self._inflight_transfers: dict[WorkerAddress, list[tuple[int, Any]]] = {}
-
-        self._mem_cleaner_task = asyncio.create_task(self._mem_cleaner())
 
     def _check_sender_fence_locked(
         self, src_addr: WorkerAddress, src_generation: int
@@ -584,6 +541,94 @@ class ChannelWorker(Worker):
                 dead_worker_address, fenced_min, force_local_reset=True
             )
         return result
+
+    async def _transfer(
+        self, peer: WorkerAddress, generation: int | None, start: Callable[[], Any]
+    ) -> Any:
+        """Keep a pending P2P transfer bound to the RPC caller's generation."""
+        if generation is None or generation <= 0:
+            return await start().async_wait()
+
+        # Death notifications advance the fence before acquiring _comm_lock.
+        # Recheck after submission so a concurrent reset cannot replay this work.
+        error = None
+        with self._comm_lock:
+            with self._generation_fence_lock:
+                self._check_sender_fence_locked(peer, generation)
+            work = start()
+            with self._generation_fence_lock:
+                minimum = self._min_valid_generation_by_sender.get(peer, 0)
+                if generation >= minimum:
+                    entry = (generation, work)
+                    self._inflight_transfers.setdefault(peer, []).append(entry)
+            if generation < minimum:
+                error = StaleGenerationError(
+                    f"Channel {self._group_name} fenced {peer.get_name()} "
+                    f"(generation={generation} < min_valid={minimum})."
+                )
+                work._fail_done(error)
+        if error is not None:
+            self._teardown_fenced_sender_groups(peer, minimum, force_local_reset=True)
+            raise error
+        try:
+            return await work.async_wait()
+        finally:
+            with self._generation_fence_lock:
+                entries = self._inflight_transfers.get(peer)
+                if entries and entry in entries:
+                    entries.remove(entry)
+                    if not entries:
+                        self._inflight_transfers.pop(peer)
+
+
+class ChannelWorker(GenerationFenceMixin, Worker):
+    """The actual worker that holds the channel."""
+
+    MEM_CLEAN_THRESHOLD = 0.4
+    MEM_CLEAN_PERIOD_SECONDS = 5
+
+    def __init__(
+        self,
+        maxsize: int = 0,
+        collector: Any = None,
+        dispatcher: Any = None,
+        context: ChannelContext | None = None,
+        auto_recovery: bool = False,
+        node_rank_to_channel_rank: Optional[dict[int, int]] = None,
+    ):
+        """Initialize the ChannelWorker with a maximum size for the queue.
+
+        Args:
+            maxsize (int): The maximum size of the default channel queue. Defaults to 0 (unbounded).
+            collector (Any): Collector spec transforming items on the way in. See
+                :func:`~rlinf.scheduler.channel.hooks.resolve_collector`. Defaults to pass-through.
+            dispatcher (Any): Dispatcher spec choosing each item's consumer. See
+                :func:`~rlinf.scheduler.channel.hooks.resolve_dispatcher`. Defaults to one shared queue per key.
+            context (ChannelContext): Description of the channel handed to both hooks' ``setup``.
+            auto_recovery (bool): Whether the channel owner restarts crashed channel actors.
+            node_rank_to_channel_rank (Optional[dict[int, int]]): Mapping from cluster node rank
+                to channel replica rank for distributed locality routing.
+
+        """
+        super().__init__(auto_recovery=auto_recovery)
+        self._queue_map: dict[str, PeekQueue] = {}
+        self._queue_map[DEFAULT_KEY] = PeekQueue(maxsize=maxsize)
+        self._key_to_channel_rank: dict[Any, int] = {}
+        self._node_rank_to_channel_rank: dict[int, int] = dict(
+            node_rank_to_channel_rank or {}
+        )
+
+        self._context = context or ChannelContext(name=self.worker_address.get_name())
+        self._collector = resolve_collector(collector)
+        if self._collector.commit_on_collect and maxsize > 0:
+            raise ValueError("Atomic collector outputs require unbounded queues.")
+        self._dispatcher = resolve_dispatcher(dispatcher)
+        self._collector.setup(self._context)
+        self._dispatcher.setup(self._context)
+        # Private per-consumer queues, only used when the dispatcher deals.
+        self._deals = self._dispatcher.deals
+        self._consumer_queues: dict[str, dict[str, PeekQueue]] = {}
+        self._mem_cleaner_task = asyncio.create_task(self._mem_cleaner())
 
     def _consumer_queue(self, key: Any, consumer: str) -> PeekQueue:
         """Return the private queue holding ``key`` items dealt to ``consumer``."""
@@ -852,44 +897,6 @@ class ChannelWorker(Worker):
                     sender_generation=src_generation,
                 )
             return collected
-
-    async def _transfer(
-        self, peer: WorkerAddress, generation: int | None, start: Callable[[], Any]
-    ) -> Any:
-        """Keep a pending P2P transfer bound to the RPC caller's generation."""
-        if generation is None or generation <= 0:
-            return await start().async_wait()
-
-        # Death notifications advance the fence before acquiring _comm_lock.
-        # Recheck after submission so a concurrent reset cannot replay this work.
-        error = None
-        with self._comm_lock:
-            with self._generation_fence_lock:
-                self._check_sender_fence_locked(peer, generation)
-            work = start()
-            with self._generation_fence_lock:
-                minimum = self._min_valid_generation_by_sender.get(peer, 0)
-                if generation >= minimum:
-                    entry = (generation, work)
-                    self._inflight_transfers.setdefault(peer, []).append(entry)
-            if generation < minimum:
-                error = StaleGenerationError(
-                    f"Channel {self._group_name} fenced {peer.get_name()} "
-                    f"(generation={generation} < min_valid={minimum})."
-                )
-                work._fail_done(error)
-        if error is not None:
-            self._teardown_fenced_sender_groups(peer, minimum, force_local_reset=True)
-            raise error
-        try:
-            return await work.async_wait()
-        finally:
-            with self._generation_fence_lock:
-                entries = self._inflight_transfers.get(peer)
-                if entries and entry in entries:
-                    entries.remove(entry)
-                    if not entries:
-                        self._inflight_transfers.pop(peer)
 
     async def put(
         self,
